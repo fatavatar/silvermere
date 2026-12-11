@@ -14,7 +14,8 @@
 //! - Key definitions ([`keys`]): 0x1E bytes per segment, v5 consecutive from FCR+0x110,
 //!   v6 through the key attribute table.
 //! - Data pages (`pages`): v5 logical page n is physical page n; v6 maps through the
-//!   PAT (`pat`) and only `'D'`/`'V'` pages count.
+//!   PAT (`pat`) and only `'D'`/`'V'` pages count. The walk starts at page 1: page 0 is
+//!   the FCR, whatever its byte 5 says.
 //!
 //! # Record order (the ordinal contract)
 //!
@@ -182,10 +183,10 @@ impl BtrieveFile {
             page: vec![0; page_length],
             scratch: Vec::new(),
             out: Vec::new(),
-            next_page: match self.header.version {
-                Version::V5 => 0,
-                Version::V6 => 1,
-            },
+            // Page 0 is the FCR in both versions. A v5 FCR's byte 5 can have the high bit
+            // that marks a data page, so the walk must not start there (MBBSEmu's
+            // `LoadBtrieveRecords` starts at page 1, "since the first page is the header").
+            next_page: 1,
             current_page: 0,
             page_offset: 0,
             slot: None,
