@@ -22,13 +22,15 @@ use crate::events::{Reason, SessionCommand, SessionEvent, SessionId};
 use crate::line_editor::{EditorEvent, LineEditor};
 use crate::rlogin::{self, RloginConfig, RloginHello};
 use crate::telnet::parser::{IAC, NOP};
-use crate::telnet::{TelnetCodec, escape_into};
+use crate::telnet::{TelnetCodec, TelnetEvent, escape_into, frame_charset_request, frame_gmcp};
 
 /// Commands the engine may have in flight to one session before `try_send` reports full.
 const COMMAND_CAPACITY: usize = 256;
 /// How long a `Close` waits for queued output to drain.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const READ_CHUNK: usize = 4096;
+/// Non-line events (NAWS, GMCP) queued for the engine before reading pauses.
+const OUTBOX_LIMIT: usize = 64;
 /// How long the bytes after a completed line wait for the engine to say it has run the line
 /// (`SessionCommand::LineDone`). The host the original ran on handled one line before it
 /// echoed the next, so a line that switches the echo off (`add_delay`) is not followed by the
@@ -58,6 +60,14 @@ pub struct SessionConfig {
     /// to character mode or closes. More than [`HELD_OUTPUT_LIMIT`] held goes out at once.
     /// MBBSEmu wrote output between typed characters. Off by default.
     pub hold_output_while_typing: bool,
+    /// Where each player's screen is recorded for the sysop watching it; `None` for none.
+    pub screens: Option<Arc<crate::Screens>>,
+    /// Offer GMCP (`IAC WILL GMCP`) on telnet connections (`net.gmcp`).
+    pub gmcp: bool,
+    /// Offer CHARSET (`IAC WILL CHARSET`) on telnet connections and, when the client agrees,
+    /// ask it to read the text as this character set (`IBM437`); `None` for no offer
+    /// (`net.charset_negotiation`).
+    pub charset: Option<Vec<u8>>,
 }
 
 /// The most output held while a line is typed (`hold_output_while_typing`) before it is
@@ -71,6 +81,9 @@ impl Default for SessionConfig {
             heartbeat: None,
             hold_line_echo: false,
             hold_output_while_typing: false,
+            screens: None,
+            gmcp: false,
+            charset: None,
         }
     }
 }
@@ -86,7 +99,12 @@ pub struct ServerConfig {
     /// inherit it). Without a cap the kernel buffers megabytes for a client that stopped
     /// reading, and the output-queue bound would take that long to notice.
     pub socket_send_buffer: u32,
+    /// `net.keepalive_secs`: probe a connection after this long without traffic and drop
+    /// it when the probes go unanswered ([`crate::keepalive`]); `None` for no probes.
+    pub keepalive: Option<Duration>,
     pub session: SessionConfig,
+    /// The IP bans: a telnet connection it refuses is closed before anything is sent.
+    pub ip_filter: Option<Arc<dyn crate::network::IpFilter>>,
 }
 
 impl Default for ServerConfig {
@@ -95,7 +113,9 @@ impl Default for ServerConfig {
             max_sessions: 64,
             full_message: b"The server is full. Please try again later.\r\n".to_vec(),
             socket_send_buffer: 32 * 1024,
+            keepalive: None,
             session: SessionConfig::default(),
+            ip_filter: None,
         }
     }
 }
@@ -211,8 +231,21 @@ async fn accept_loop(
             drop(stream);
             continue;
         }
+        if rlogin.is_none()
+            && let Some(filter) = &shared.config.ip_filter
+            && filter.refuses(crate::network::canonical(peer.ip()))
+        {
+            tracing::info!(%peer, "connection from a banned address closed");
+            drop(stream);
+            continue;
+        }
         // Small writes (echo, prompts) must not wait on Nagle.
         let _ = stream.set_nodelay(true);
+        if let Some(idle) = shared.config.keepalive
+            && let Err(e) = crate::keepalive::enable(&stream, idle)
+        {
+            tracing::warn!(%peer, %e, "TCP keepalive could not be set on this connection");
+        }
         let Ok(permit) = Arc::clone(&shared.slots).try_acquire_owned() else {
             tracing::info!(%peer, "server full; connection refused");
             let message = shared.config.full_message.clone();
@@ -290,7 +323,9 @@ async fn run(
     permit: Option<OwnedSemaphorePermit>,
     rlogin: Option<(RloginHello, Vec<u8>)>,
 ) {
+    let screens = config.screens.clone();
     let mut session = Session::new(stream, config);
+    session.id = id;
     let hello = rlogin.map(|(hello, ahead)| {
         session.raw = true;
         session.out.clear();
@@ -307,6 +342,9 @@ async fn run(
         }
         other => tracing::debug!(?id, reason = ?other, "session ended"),
     }
+    if let Some(screens) = screens {
+        screens.end(id);
+    }
     // Free the slot before the engine hears about it, so a reconnect is not refused.
     drop(permit);
     let _ = to_engine.send((id, SessionEvent::Disconnect(reason))).await;
@@ -320,7 +358,7 @@ struct Session {
     editor: LineEditor,
     /// Decoded input not yet fed to the editor (held while the editor's queue is full).
     inbox: VecDeque<u8>,
-    /// Engine-bound events that are not editor output (NAWS).
+    /// Engine-bound events that are not editor output (NAWS, GMCP).
     outbox: VecDeque<SessionEvent>,
     /// Escaped bytes waiting for the socket.
     out: Vec<u8>,
@@ -333,28 +371,42 @@ struct Session {
     held_out: Vec<u8>,
     /// An rlogin session: plain bytes both ways, no telnet commands.
     raw: bool,
+    /// The address the connection comes from, sent to the engine first.
+    peer: Option<std::net::IpAddr>,
+    /// The connection's number, for its screen record.
+    id: SessionId,
 }
 
 impl Session {
     fn new(stream: TcpStream, config: SessionConfig) -> Self {
+        let peer = stream
+            .peer_addr()
+            .ok()
+            .map(|a| crate::network::canonical(a.ip()));
+        let out = TelnetCodec::offers_with(config.gmcp, config.charset.is_some());
         Self {
+            peer,
             stream: Some(stream),
-            config,
-            codec: TelnetCodec::new(),
+            codec: TelnetCodec::with_offers(config.gmcp, config.charset.as_deref()),
             editor: LineEditor::new(),
             inbox: VecDeque::new(),
             outbox: VecDeque::new(),
-            out: TelnetCodec::offers().to_vec(),
+            out,
+            config,
             last_output: Instant::now(),
             hold_until: None,
             held_echo: Vec::new(),
             held_out: Vec::new(),
             raw: false,
+            id: SessionId(0),
         }
     }
 
     /// Queues output bytes: as they are on an rlogin session, IAC doubled on telnet.
     fn put(&mut self, bytes: &[u8]) {
+        if let Some(screens) = &self.config.screens {
+            screens.record(self.id, bytes);
+        }
         if self.raw {
             self.out.extend_from_slice(bytes);
         } else {
@@ -375,6 +427,16 @@ impl Session {
                     self.put(&bytes);
                 }
             }
+            Some(SessionCommand::Gmcp(message)) => {
+                if !self.raw && self.codec.gmcp_active() {
+                    frame_gmcp(&message, &mut self.out);
+                }
+            }
+            Some(SessionCommand::Charset(name)) => {
+                if !self.raw && self.codec.charset_active() {
+                    frame_charset_request(&name, &mut self.out);
+                }
+            }
             Some(SessionCommand::SetEcho(mode)) => self.editor.set_echo(mode),
             Some(SessionCommand::SetCharMode(on)) => {
                 self.editor.set_char_mode(on);
@@ -383,6 +445,14 @@ impl Session {
                 }
             }
             Some(SessionCommand::LineStarted) => self.release_echo(),
+            Some(SessionCommand::Inject(bytes)) => {
+                if self.editor.char_mode() {
+                    self.outbox.extend(bytes.into_iter().map(SessionEvent::Key));
+                    self.outbox.push_back(SessionEvent::Key(b'\r'));
+                } else {
+                    self.outbox.push_back(SessionEvent::Line(bytes));
+                }
+            }
             Some(SessionCommand::LineDone) => {
                 self.release_echo();
                 self.hold_until = None;
@@ -415,6 +485,14 @@ impl Session {
         mut commands: mpsc::Receiver<SessionCommand>,
         rlogin: Option<RloginHello>,
     ) -> Reason {
+        if let Some(peer) = self.peer
+            && to_engine
+                .send((id, SessionEvent::Peer(peer)))
+                .await
+                .is_err()
+        {
+            return Reason::Closed;
+        }
         if let Some(hello) = rlogin
             && to_engine
                 .send((id, SessionEvent::Rlogin(hello)))
@@ -488,7 +566,11 @@ impl Session {
                 let _ = wr.shutdown().await;
                 return Reason::Closed;
             }
-            let can_read = !eof && close_by.is_none() && self.inbox.is_empty();
+            // the outbox bound keeps a client that floods GMCP from queueing without limit
+            let can_read = !eof
+                && close_by.is_none()
+                && self.inbox.is_empty()
+                && self.outbox.len() < OUTBOX_LIMIT;
             let heartbeat_at = self
                 .config
                 .heartbeat
@@ -501,10 +583,18 @@ impl Session {
                     Ok(n) if self.raw => self.inbox.extend(&raw[..n]),
                     Ok(n) => {
                         let mut reply = Vec::new();
-                        if let Some(caps) = self.codec.decode(&raw[..n], &mut self.inbox, &mut reply) {
-                            self.outbox.push_back(SessionEvent::Naws(caps.columns, caps.rows));
-                        }
+                        let mut events = Vec::new();
+                        self.codec.decode_events(&raw[..n], &mut self.inbox, &mut reply, &mut events);
                         self.out.extend_from_slice(&reply);
+                        for e in events {
+                            match e {
+                                TelnetEvent::Naws(caps) => self.outbox.push_back(SessionEvent::Naws(caps.columns, caps.rows)),
+                                TelnetEvent::Gmcp(on) => self.outbox.push_back(SessionEvent::Gmcp(on)),
+                                TelnetEvent::GmcpMessage(m) => self.outbox.push_back(SessionEvent::GmcpMessage(m)),
+                                TelnetEvent::CharsetAnswered(_) => {}
+                                TelnetEvent::CharsetAccepted(name) => self.outbox.push_back(SessionEvent::Charset(name)),
+                            }
+                        }
                     }
                     Err(e) if is_drop(&e) => eof = true,
                     Err(e) => return Reason::Io(e.kind()),

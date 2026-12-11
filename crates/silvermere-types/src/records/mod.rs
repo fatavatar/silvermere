@@ -23,6 +23,7 @@ pub mod item_ownership;
 pub mod layout;
 pub mod message;
 pub mod monster;
+pub mod plus;
 pub mod race;
 pub mod room;
 pub mod runtime;
@@ -43,8 +44,13 @@ pub use message::Message;
 pub use monster::{
     ActiveMonster, ActiveSpell, KnownMonster, MonsterAttack, MonsterItem, MonsterSpell,
 };
+pub use plus::{Description, Registry};
 pub use race::Race;
-pub use room::{Exit, Room, RoomItem};
+pub use room::{
+    AbilityExit, AlignmentExit, CastExit, ClassOrRaceExit, DoorExit, Exit, ExitParams, HiddenExit,
+    ItemExit, KeyExit, LevelExit, Lock, RemoteExit, Room, RoomItem, SpellTrapExit, TextExit,
+    TimedExit, TrapExit, TrapState,
+};
 pub use runtime::{BigExp, ForgetEntry, PendingCommand, TopEntry, UserFlags, UserState};
 pub use shop::{Shop, ShopSlot};
 pub use spell::Spell;

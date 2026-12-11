@@ -250,7 +250,43 @@ async fn a_worldgroup_realm_brings_its_accounts_profiles_and_evil_points() {
     );
     assert_eq!(db.evil_points().get(mira).await.unwrap().unwrap().evil, -42);
 
-    // A second import keeps an account that has a password (a player may have changed it)
+    // A second import over the world is refused unless it says what becomes of the state
+    // (issue 34)
+    let again = Importer::new(live(&d), Some(db)).run().await;
+    assert!(
+        matches!(
+            again,
+            Err(silvermere_import::importer::ImportError::WorldExists { .. })
+        ),
+        "{again:?}"
+    );
+
+    // An import keeps an account that already has a password (a player may have changed
+    // it): here one made before the realm was imported into a new database
+    let kept_db = TestDb::sqlite_temp().await.unwrap();
+    let kept: &Db = &kept_db;
+    kept.accounts()
+        .insert(&silvermere_db::repo::Account::new(
+            "Mira",
+            &silvermere_auth::password::hash("changed"),
+            jiff::Timestamp::now(),
+        ))
+        .await
+        .unwrap();
+    let report = Importer::new(live(&d), Some(kept)).run().await.unwrap();
+    let notes: Vec<String> = report.uncarried.iter().map(|n| n.to_string()).collect();
+    assert!(
+        notes.contains(
+            &"not carried [WGSUSR2.DAT] record 1 (userid Mira): the account already has a \
+              password, kept (--reset-state rewrites it)"
+                .to_string()
+        ),
+        "{notes:#?}"
+    );
+    let (_, _, hash) = roles(kept, "Mira").await;
+    assert!(verify("changed", &hash));
+    kept_db.close().await;
+    // the first database's Mira, changed by her player
     db.accounts()
         .update(
             mira,
@@ -261,16 +297,6 @@ async fn a_worldgroup_realm_brings_its_accounts_profiles_and_evil_points() {
         )
         .await
         .unwrap();
-    let report = Importer::new(live(&d), Some(db)).run().await.unwrap();
-    let notes: Vec<String> = report.uncarried.iter().map(|n| n.to_string()).collect();
-    assert!(
-        notes.contains(
-            &"not carried [WGSUSR2.DAT] record 1 (userid Mira): the account already has a \
-              password, kept (--reset-state rewrites it)"
-                .to_string()
-        ),
-        "{notes:#?}"
-    );
     let (_, _, hash) = roles(db, "Mira").await;
     assert!(verify("changed", &hash));
     // --reset-state writes it from the realm again

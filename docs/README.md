@@ -8,10 +8,14 @@
 | [deploy-checklist.md](deploy-checklist.md) | A real VPS deploy step by step (SQLite, then hosted PostgreSQL), with what to check and paste back |
 | [cli.md](cli.md) | every `silvermere` command and flag, with where its details are |
 | [sysop.md](sysop.md) | first steps for a new sysop, and the sysop commands |
+| [web.md](web.md) | the server's own web pages: documentation, FAQ, the settings editor and the sysop console |
+| [faq.md](faq.md) | short answers to what sysops ask first |
+| [clients.md](clients.md) | connecting: plain telnet, MegaMud, Mudlet (the mapper package, health and mana) and other MUD clients; what the server negotiates |
 | [config.md](config.md) | every `silvermere.toml` key, its environment variable, default and original name |
 | [config-defaults.md](config-defaults.md) | every option of the original and what became of it (generated) |
 | [differences.md](differences.md) | what is different from the original |
 | [import.md](import.md) | importing the legacy world files |
+| [mods.md](mods.md) | Nightmare Redux mod packs: preview, apply, roll back, undo |
 | [admin-api.md](admin-api.md) | the admin HTTP API |
 | [site.md](site.md) | the realm's web site and its MajorMUD Explorer database |
 | [overlays.md](overlays.md) | content overlays: new and changed content as TOML, and their news |
@@ -26,7 +30,7 @@ Not written yet: `legacy-clients.md` and `human-play-checklist.md` (TODO(T-062))
 | Page | What it covers |
 |---|---|
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | conventions, crate dependency rule, one card one PR |
-| [engine.md](engine.md), [net.md](net.md), [text.md](text.md), [types.md](types.md), [testkit.md](testkit.md) | crate notes |
+| [engine.md](engine.md), [engine/majormud-plus.md](engine/majormud-plus.md), [net.md](net.md), [text.md](text.md), [types.md](types.md), [testkit.md](testkit.md) | crate and add-on notes |
 | [testing.md](testing.md) | running the tests, and which ones need the original game |
 
 The checks: `python3 tools/docs/check_links.py` (links, anchors, CLI subcommands in `bash` blocks) and

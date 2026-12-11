@@ -3,7 +3,13 @@
 
 use crate::common;
 
-use silvermere_db::{Db, Dialect, TestDb};
+use silvermere_db::{Db, Dialect, TestDb, WorldImport, world_import};
+use silvermere_types::flags::RoomFlags;
+use silvermere_types::ids::{RoomId, RoomKey};
+use sqlx::migrate::Migrator;
+
+// the first release shipped migrations 0001 and 0002: the oldest openable base.
+const OLDEST_SUPPORTED: i64 = 2;
 
 #[tokio::test]
 async fn migrations_apply_and_are_idempotent() {
@@ -15,6 +21,150 @@ async fn migrations_apply_and_are_idempotent() {
     assert_eq!(dialect, Dialect::from_url(test.url()).unwrap());
     assert_eq!(test.rooms().all().await.unwrap(), vec![]);
     assert_eq!(test.characters().count().await.unwrap(), 0);
+    test.close().await;
+}
+
+// The Plus descriptions migration (0004) was in the tree before the registry table was added;
+// a database that applied it must gain 0005 on the next start, not fail on a changed 0004.
+// The intermediate branch state that had the registry in 0004 is not covered: it was never
+// released, and a database from it is recreated under the pre-release rule (docs/install.md).
+#[tokio::test]
+async fn a_descriptions_database_gains_the_registry_table() {
+    let test = TestDb::from_env_unmigrated().await.unwrap();
+    let full = test.dialect().migrator();
+    let through_descriptions: Vec<_> = full.iter().filter(|m| m.version <= 4).cloned().collect();
+    Migrator::with_migrations(through_descriptions)
+        .run(&test.pool())
+        .await
+        .unwrap();
+
+    test.migrate().await.unwrap();
+    assert!(test.registries().get("Nobody").await.unwrap().is_none());
+    test.close().await;
+}
+
+// Before upstream 1.2.0 took 0003-0005, this fork numbered its own migrations 0003-0005
+// (overlay records, overlay changes, text content). A database from then records them as 3-5:
+// a start renumbers them to 1003-1005 and then applies upstream's 3-5 as new.
+#[tokio::test]
+async fn a_database_with_the_fork_migrations_at_3_to_5_gains_upstreams() {
+    let test = TestDb::from_env_unmigrated().await.unwrap();
+    let full = test.dialect().migrator();
+    let old_fork: Vec<_> = full
+        .iter()
+        .filter(|m| m.version <= 2 || m.version >= 1003)
+        .map(|m| {
+            let mut m = m.clone();
+            if m.version >= 1003 {
+                m.version -= 1000;
+            }
+            m
+        })
+        .collect();
+    Migrator::with_migrations(old_fork)
+        .run(&test.pool())
+        .await
+        .unwrap();
+
+    test.migrate().await.unwrap();
+    // a second start finds nothing to move
+    test.migrate().await.unwrap();
+
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&test.pool())
+            .await
+            .unwrap();
+    let expected: Vec<(i64, Vec<u8>)> = full
+        .iter()
+        .map(|m| (m.version, m.checksum.to_vec()))
+        .collect();
+    assert_eq!(applied, expected);
+    // upstream's 0005 and the fork's 1005 both hold
+    assert!(test.registries().get("Nobody").await.unwrap().is_none());
+    assert!(test.help_topics().all().await.unwrap().is_empty());
+    test.close().await;
+}
+
+#[tokio::test]
+async fn a_first_release_database_upgrades_and_keeps_its_players() {
+    let test = TestDb::from_env_unmigrated().await.unwrap();
+
+    // the schema the first release shipped
+    let full = test.dialect().migrator();
+    let base: Vec<_> = full
+        .iter()
+        .filter(|m| m.version <= OLDEST_SUPPORTED)
+        .cloned()
+        .collect();
+    assert_eq!(base.len(), 2, "the first release shipped 0001 and 0002");
+    Migrator::with_migrations(base)
+        .run(&test.pool())
+        .await
+        .unwrap();
+
+    // the rows that release held
+    sqlx::raw_sql(include_str!("fixtures/v0_1_0.sql"))
+        .execute(&test.pool())
+        .await
+        .unwrap();
+
+    // every migration since, as a start applies them
+    test.migrate().await.unwrap();
+
+    // what the server reads afterwards: every row the fixture loaded
+    let account = test.accounts().by_username("Mira").await.unwrap().unwrap();
+    assert_eq!(account.account.roles, vec!["player".to_owned()]);
+    assert_eq!(
+        world_import::state(&test).await.unwrap(),
+        WorldImport::Finished
+    );
+
+    let row = test
+        .characters()
+        .by_account(account.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.account, account.id);
+    assert_eq!(row.character.userid, "Mira");
+    assert_eq!(row.character.firstname, "Mirabel");
+    assert_eq!(row.character.level, 7);
+    assert_eq!(row.character.version, 22);
+    // its child rows
+    assert_eq!(row.character.spells[0].0, 1);
+    assert_eq!(row.character.spellvals[0], 5);
+    assert_eq!(row.character.spellrnds[0], 3);
+    assert_eq!(row.character.items[0].0, 1);
+    assert_eq!(row.character.itemuses[0], 4);
+    assert_eq!(row.character.keys[0].0, 1);
+    assert_eq!(row.character.keyuses[0], 4);
+    assert_eq!(row.character.worn[0].0, 1);
+    assert_eq!(row.character.wornuses[0], 4);
+    assert_eq!(row.character.spellbook[0].0, 1);
+    assert_eq!(row.character.trailmaps[0].0, 1);
+    assert_eq!(row.character.trailrooms[0].0, 2140);
+    assert_eq!(row.character.abils[0].0.code(), 1);
+    assert_eq!(row.character.abils[0].1, 3);
+
+    // the room, its state and its child rows
+    let room = test
+        .rooms()
+        .get(RoomKey::new(1, 2140))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(room.name, "The Old Road");
+    assert_eq!(room.owner, "Mira");
+    assert_eq!(room.coins.copper, 17);
+    assert!(room.flags.contains(RoomFlags::SPECALIVE));
+    assert_eq!(room.exits[0].target, RoomId(2139));
+    assert_eq!(room.items[0].item.0, 1);
+    assert_eq!(room.items[0].uses, 4);
+    assert_eq!(room.items[0].count, 2);
+    assert_eq!(room.monsters[0].0, 1);
+    assert_eq!(room.placed[0].0, 1);
+
     test.close().await;
 }
 

@@ -31,7 +31,9 @@
 pub mod backup;
 pub mod dialect;
 pub mod events;
+pub mod fork_migrations;
 pub mod guard;
+pub mod import_tx;
 pub mod latency;
 pub mod overlay_records;
 pub mod persist;
@@ -42,7 +44,8 @@ pub mod world_import;
 pub use dialect::{Dialect, drop_ignored_params, redact_url, split_password};
 pub use events::{Event, Events};
 pub use guard::{GuardLost, TryAcquire, Watchdog, WriterGuard};
-pub use persist::{Persist, PersistConfig, PersistStatus, Write};
+pub use import_tx::{ContentKey, ImportTx};
+pub use persist::{Held, HoldHandle, Persist, PersistConfig, PersistStatus, Write};
 pub use pool::{Db, TestDb};
 pub use world_import::WorldImport;
 

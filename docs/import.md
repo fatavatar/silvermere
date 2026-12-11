@@ -7,10 +7,10 @@ normalised schema (`docs/schema.md`), then unpacks the runtime text files into
 game's record layouts (`crates/silvermere-import`).
 
 ```
-silvermere import [ZIP|DIR | --from DIR|ZIP | --download] [--live] [--map-files WCCMP001.VIR,NEWMP001.VIR] [--dry-run]
+silvermere import [ZIP|DIR|FILE.mdb | --from DIR|ZIP|FILE.mdb | --download] [--live] [--map-files WCCMP001.VIR,NEWMP001.VIR] [--dry-run]
                   [--json OUT] [--content-only | --reset-state] [--with-users] [--door-users]
                   [--allow-duplicates] [--legacy-tz ZONE] [--no-patches | --patches PATH]
-                  [--overwrite-assets] [--database-url URL] [--overlay DIR]...
+                  [--overwrite-assets] [--plus DIR|ZIP] [--database-url URL] [--overlay DIR]...
 ```
 
 ## Sources
@@ -37,6 +37,8 @@ silvermere import [ZIP|DIR | --from DIR|ZIP | --download] [--live] [--map-files 
   (not checked: a zip you give is yours).
 - **`--from DIR`**: a directory holding the files (names in any case); works offline.
 - **`--from DIR --live`**: a running realm (see "Live import").
+- **`FILE.mdb`** or **`--from FILE.mdb`**: a Nightmare Redux database, applied over the stock
+  world (see "Nightmare Redux databases").
 
 ## Flags
 
@@ -58,6 +60,7 @@ silvermere import [ZIP|DIR | --from DIR|ZIP | --download] [--live] [--map-files 
 | `--no-patches` | Skip the `WCCUPDAT.DAT` patches (see "Patches"). |
 | `--patches PATH` | The patch file to apply instead of `DIR/WCCUPDAT.DAT`. A missing file is a warning, not an error. |
 | `--overwrite-assets` | Replace the files already in `<data_dir>/assets/` (by default they are kept). |
+| `--plus DIR\|ZIP` | Copy MajorMUD Plus's `WCCMMPLS.MSG` from this directory or zip into `<data_dir>/assets/`, replacing the copy the distribution supplied. The stock package ships the file, so this is only needed for another edition's copy. |
 | `--database-url URL` | `sqlite://...` or `postgres://...`; also `SILVERMERE_DATABASE_URL`. Default `sqlite://data/silvermere.db`. Migrations run first. |
 | `--overlay DIR` | A content overlay to apply after the import (repeatable, in order); see [overlays.md](overlays.md). Not with `--dry-run`. |
 
@@ -75,13 +78,14 @@ patches [WCCUPDAT.DAT] UPD_ROOM    26720 applied (6948 rewritten), 0 inserted
 patches [WCCUPDAT.DAT]: 38754 records, seqnum 1..38754, 21 gang shops left alone
 assets [WCCHSE.ZIP]: 47 files, 47 written, 0 kept
 ...
-assets [text files]: 8 files, 8 written, 0 kept
+assets [text files]: 9 files, 9 written, 0 kept
 assets [WCCMMUD.DLL]: 1 files, 1 written, 0 kept
 ```
 
 That is the stock import. Each description archive gets its own line (`WCCHSE.ZIP` 47,
 `WCCEMB.ZIP` 10, `WCCBAN.ZIP` 10, `WCCSTA.ZIP` 14, `WCCSTO.ZIP` 7), and `[text files]` counts the
-loose ones (the map, the release notes and the sysop menu texts).
+loose ones (the map, the release notes, the sysop menu texts and MajorMUD Plus's message
+file).
 
 A record whose key repeats one already read is skipped, and so is a bank book (with
 `--with-users`) whose userid has no account and is not a character of the import; any such
@@ -160,6 +164,13 @@ the stock file replaces the one that does not parse, which is kept beside it as 
 and one line says so. The same check runs when the server starts, downloading the package if
 needed, so one file never leaves all the help and screens uninstalled.
 
+MajorMUD Plus's message file ships loose in the distribution, so the ordinary pass writes
+it like any other asset: a plain import installs `WCCMMPLS.MSG`, and the add-on's other files
+(`WCCMMPLS.DLL` and so on) are left alone. `--plus DIR|ZIP` replaces that copy with another
+edition's, because naming the add-on is an explicit request for its text. A data directory
+imported before the add-on existed has no copy: the start-up check above treats it like a
+missing `DLLTEXT.TXT` and copies the stock package's, so no sysop has to run a command for it.
+
 Names match in any case, as on DOS. A file already in the assets directory is kept (counted
 "kept") unless `--overwrite-assets`, which writes over it under its existing name. A dry run
 counts and writes nothing. A damaged archive fails the import, naming it.
@@ -218,6 +229,18 @@ included. Stop the BBS first (or copy the files from a clean shutdown).
   state (floor items, coins, owners, ...), shop stock, monster state and `items.active` come
   from the realm's records through the same state path as the stock import: created where
   missing by default, rewritten with `--reset-state`, untouched with `--content-only`.
+- **Over a world.** Into a database that already holds rooms (the stock world `silvermere
+  setup` or the first start builds, or an earlier import), a live import without
+  `--reset-state` or `--content-only` is refused before anything is written (issue 34). The
+  default keeps the state already there, which would leave the realm's rooms and shops with
+  the old world's monsters, floor items and shop stock: a custom shop slot sold out, a room
+  naming active monsters that are other monsters in the realm. `--reset-state` replaces the
+  state with the realm's; active monsters the realm does not hold are deleted.
+- **Character names.** First names and userids are unique among characters, in any case.
+  A character the import would write with the first name or userid of another account's
+  character, or of another of its own players, is an error found before anything is written,
+  naming both (issue 34): rename or delete one (`silvermere account delete NAME`) and import
+  again.
 - **Patches.** `WCCUPDAT.DAT` is applied as for the stock set: the original applies it at
   every start, so a realm's next start would have applied it too.
 - **Per record.** A record read and not written that is not a duplicate key or a skip by
@@ -236,11 +259,8 @@ included. Stop the BBS first (or copy the files from a clean shutdown).
   systems.
 - **Btrieve features of a live file.** The reader handles v5 and v6 files with records (the
   v6 ones through the page allocation table and the active FCR copy, tested on Worldgroup's
-  own `GALTELA.DAT` and `WGSMENU2.DAT`, `tests/btrieve_fixtures.rs`). A large v6 file can hold
-  an all-zero page where a page allocation table belongs, with the table on the next two
-  pages and the file's stored page numbers not counting that page: a realm's 151 MB
-  `WCCMP002.DAT` and 183 MB `WCCUPDA2.DAT` both have it at physical page 30722. The reader finds
-  such pages when it opens the file (`btrieve/pat.rs`). These are refused, naming
+  own `GALTELA.DAT` and `WGSMENU2.DAT`, `tests/btrieve_fixtures.rs`; past the 30th PAT pair
+  Btrieve 6.15 leaves a 4096-byte gap, which the reader skips, as Daydream's does). These are refused, naming
   the file, before anything is written:
 
   | Found | Error |
@@ -268,6 +288,64 @@ item, three rooms with floor state, an orphaned bank book, a vacation record) an
 round trip and each refusal. Its `.DAT` files are written at test time by
 `tests/support/btrieve_v5.rs` from the stock `.VIR` files' own pages (FCR, keys, ACS) plus data
 pages holding the records; the index pages are not rebuilt (the reader never reads them).
+
+## Nightmare Redux databases
+
+Edited realms are often passed around as Microsoft Access databases (`.mdb`) exported by
+Nightmare Redux (NMR), the Windows editor for MajorMUD's data files; MudRev and SiliconRev are
+two. `silvermere import FILE.mdb` imports one, with no Windows, NMR or Btrieve:
+
+```
+silvermere import --dry-run MudRevV11p.mdb       # read and check; writes nothing
+silvermere import --reset-state MudRevV11p.mdb   # over a world the first start built
+```
+
+**What it does.** It does what NMR's own import into a fresh set of 1.11p data files would
+do (`crates/silvermere-import/src/nmr/`). The base is the stock world, read and patched as
+`silvermere import` reads it (the cached stock package, downloaded once if needed). Then each
+row of the database is applied to the record with its key: the members NMR has a column for
+take the row's values and every other byte stays as the stock record has it; a key with no
+stock record becomes a new record (its other bytes zero). Stock records the database has no
+row for are kept, as NMR keeps them. Text blocks go by number: a number the database has
+replaces every stored part of it. The patch pass runs on the stock world before the rows, never
+after, so it cannot undo the realm's edits. The assets (help, screens, gang house texts) are the
+stock package's, and then the realm's own files in the database's folder replace them, taken as
+[Assets](#assets) takes the loose files of a source and written over what is there: MudRev's
+zip carries its `WCCMMHLP.MSG`, with the help for its races and classes. To go back to the stock
+help after a realm, import the stock world with `--overwrite-assets`.
+
+**Where each column goes.** NMR's records are the Worldgroup 3.x layouts. Each column's offset
+is generated from NMR's source by `tools/nmr/gen_columns.py` (the record types of
+`modFieldmaps_vO.bas`, packed in order, and the assignments of `frmDatabaseImport.frm`) into
+`nmr/columns.rs`: a base record is encoded in the Worldgroup layout, the row's values written
+at those offsets, and the record decoded again. As in NMR's Visual Basic, a value that does
+not fit its member (300 into a byte) is skipped, and so is an empty cell or a missing column
+(an older NMR's export lacks a few). Text is trimmed of spaces, cut at its first NUL (the
+export copies whole fixed-length members), written in Windows-1252 (the code page the export
+decoded it with, so the bytes are the realm's own CP437 ones) and zero-filled where NMR fills
+with spaces. A text block's text is shifted up by 0x20 as stored; a byte over 223 is dropped,
+as NMR drops it.
+
+**Not as NMR.** A monster's `Active`, `Date Killed` and `Time Killed` are written as 0: they
+are the counts of the server the database came from, and a stale count would keep a limited
+monster from appearing. NMR's rule for an experience award over 2,147,483,646 (it becomes
+65,538 at level 32,767) is kept.
+
+**Refusals.** As a live import, it is refused over a database that already holds a world
+unless `--reset-state` (replace the game state) or `--content-only` (keep it) says what becomes
+of the state there; `--live` with a database is an error. A file with none of NMR's `Items`,
+`Monsters`, `Rooms` or `Spells` tables is not an NMR export.
+
+**Mod packs.** The smaller `.mdb` files sysops share as mods (a spell set, a quest, a shop)
+are applied with `silvermere mod apply` instead, over the world the server has, with a
+preview, a backup, a rollback and an undo: [mods.md](mods.md).
+
+**Checked** (2026-11-27) with the MudRev (`MudRevV11p.mdb`, NMR 1.6, 2005) and SiliconRev
+(`SiliconRev.mdb`, NMR 1.6.1, 2010) databases from mudinfo.net: both import (72,571 and 72,677
+rooms, 25 classes, 18 races), the dry run's checks are clean (149 unreadable room names of
+unused slots, about 0.08% of exits to no room), and a character of the realm's own race and
+class plays. Records MudRev left as stock decode equal to stock member for member (all 64
+actions, 3,693 of 3,867 messages, 2,969 of 3,467 text blocks; the rest are the realm's edits).
 
 ## Worldgroup 3.x
 
@@ -545,8 +623,10 @@ Monster spell slots are the exception: the spell pick reads every slot's
 chance and the picked slot's level whether or not it names a spell, so `monster_spells` keeps a slot whose spell, chance or level is set (4 stock slots have a
 level with no spell).
 
-Writers: one transaction per table through the repositories' `put_many`
-(`silvermere-db`), rooms in multi-row statements of 500.
+Writers: the repositories' `put_many` (`silvermere-db`), rooms in multi-row statements of 500,
+all in one transaction with the `world_import` marker (`ImportTx`, issue 34). An import that
+fails or is cut off part way leaves the database as it was, so a start never finds a
+half-written world from it.
 
 ## Patches (`WCCUPDAT.DAT`)
 

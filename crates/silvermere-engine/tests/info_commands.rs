@@ -1096,8 +1096,14 @@ fn top_gangs() {
         ls[2],
         "Rank Gangname            Leader      Members Created"
     );
-    assert_eq!(ls[4], "1. night               Nester         3    10/14/26");
-    assert_eq!(ls[5], "2. old guard           Nester         3    10/14/26");
+    assert_eq!(
+        ls[4],
+        "1. night               Nester         3    14-OCT-26"
+    );
+    assert_eq!(
+        ls[5],
+        "2. old guard           Nester         3    14-OCT-26"
+    );
     assert_eq!(ls.len(), 6);
     insta::assert_snapshot!("top_gangs", esc(&got));
 }
@@ -1750,4 +1756,19 @@ fn the_worldgroup_module_prints_the_encumbrance_whole() {
         let inventory = lines(&take(&mut w, id)).join(" ");
         assert!(inventory.contains(want), "{inventory:?}");
     }
+}
+
+// seddonm1's differential runs against the original under MBBSEmu: LOOK at a kind of coin
+// describes it
+#[test]
+fn look_at_a_kind_of_coin() {
+    let mut h = Harness::new();
+    let id = h.player("Aldric");
+    h.line(id, "look gold");
+    let ls = lines(h.text(id).as_bytes());
+    assert!(
+        ls.iter()
+            .any(|l| l == "The gold crowns are rustic and used."),
+        "{ls:?}"
+    );
 }

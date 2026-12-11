@@ -2,8 +2,7 @@
 //!
 //! Names are the original option names in snake_case. Defaults: the values the distributed
 //! `WCCMMUD.MSG` ships for its options (John, 2026-10-14), the original's defaults for the
-//! `WCCMMUD.INI` options, and `inactive_secs = 3600`, `characters_per_account`,
-//! `open_signup` as John decided (`docs/config-defaults.md`).
+//! `WCCMMUD.INI` options, and `inactive_secs = 3600` and `open_signup` as John decided (`docs/config-defaults.md`).
 //! Ranges are the `numopt` ranges the original declares for its options.
 //! `docs/config-defaults.md` documents every option.
 
@@ -37,8 +36,6 @@ pub struct GameConfig {
     pub rng_seed: Option<u64>,
     /// `BLANK_LASTNAME_ALLOWED`.
     pub blank_lastname_allowed: bool,
-    /// Characters per account (John: 1). 1..=255.
-    pub characters_per_account: u32,
     /// Anyone may create an account with NEW (John: true).
     pub open_signup: bool,
     /// Add-on packs to load; `["all"]`.
@@ -164,6 +161,76 @@ pub struct GameConfig {
     pub cleanup: CleanupConfig,
     /// `[game.buffers]`: the record cache sizes silvermere models (T-040).
     pub buffers: BuffersConfig,
+    /// `[game.plus]`: the MajorMUD Plus add-on's settings.
+    pub plus: PlusConfig,
+}
+
+/// `[game.plus]`: MajorMUD Plus, the official add-on. The `game.addons` list turns its
+/// runtime on; these are its options, read once at start-up as the add-on read its message
+/// file's option records when the BBS started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlusConfig {
+    /// Lines allowed in a character description. 1..=10.
+    pub desclen: u32,
+    /// A new or changed description waits for a sysop's approval.
+    pub need_approval: bool,
+    /// Copper charged for a description; 0 makes edits free. 0..=1_000_000.
+    pub desc_copper: u32,
+    /// Offer the extra-life purchase. A zero price still offers it. Off by default: the
+    /// original's `BUYLIFE` is a credit price, and silvermere does not model credits.
+    pub buy_life: bool,
+    /// Copper charged for an extra life; 0 makes lives free. 0..=99_999_999.
+    pub life_copper: u32,
+    /// Minutes played per year of the registry's default age. 1..=32_767.
+    pub min_year: u32,
+    /// Age a new registry starts at when its age is left at 0. 0..=500.
+    pub start_age: u32,
+    /// ANSI colour of the custom registry values.
+    pub registry_colour: String,
+    /// The ten registry labels, printed exactly as written.
+    pub registry_labels: Vec<String>,
+    /// The ten registry prompts, printed exactly as written.
+    pub registry_prompts: Vec<String>,
+}
+
+impl Default for PlusConfig {
+    fn default() -> Self {
+        Self {
+            desclen: 6,
+            need_approval: true,
+            desc_copper: 0,
+            buy_life: false,
+            life_copper: 10_000,
+            min_year: 1_000,
+            start_age: 17,
+            registry_colour: "\u{1b}[0;36;40m".to_owned(),
+            registry_labels: vec![
+                "\u{1b}[0m  \u{1b}[32mBirthplace: ".to_owned(),
+                "\u{1b}[0m  \u{1b}[32mAssociates: ".to_owned(),
+                "\u{1b}[0m     \u{1b}[32mEnemies: ".to_owned(),
+                "\u{1b}[0m \u{1b}[32mFav Hangout: ".to_owned(),
+                "\u{1b}[0;32m  Fav Weapon: ".to_owned(),
+                "\u{1b}[0m    \u{1b}[32mDemeanor: ".to_owned(),
+                "\u{1b}[0m    \u{1b}[32mDislikes: ".to_owned(),
+                "\u{1b}[0m    \u{1b}[32mComments: ".to_owned(),
+                "\u{1b}[0m            \u{1b}[32m: ".to_owned(),
+                "\u{1b}[0m  \u{1b}[32mLast Words: ".to_owned(),
+            ],
+            registry_prompts: vec![
+                "\u{1b}[0m\n\u{1b}[32mYour character's birthplace: ".to_owned(),
+                "\u{1b}[0m\n\u{1b}[32mAssociates or friends in the Realm: ".to_owned(),
+                "\u{1b}[0m\n     \u{1b}[32mEnemies: ".to_owned(),
+                "\u{1b}[0m\n\u{1b}[32mFavorite Hangout: ".to_owned(),
+                "\u{1b}[0m\n\u{1b}[32mYour weapon of choice: ".to_owned(),
+                "\u{1b}[0m\n\u{1b}[32mYour demeanor or behaviour: ".to_owned(),
+                "\u{1b}[0m\n\u{1b}[32mDislikes: ".to_owned(),
+                "\u{1b}[0m\n\u{1b}[32mComments line one: ".to_owned(),
+                "\u{1b}[0m\n\u{1b}[32mComments line two: ".to_owned(),
+                "\u{1b}[0m\n\u{1b}[32mClosing Statement: ".to_owned(),
+            ],
+        }
+    }
 }
 
 /// `[game.buffers]`: the sizes of the original's record caches that silvermere models. Only
@@ -178,11 +245,19 @@ pub struct BuffersConfig {
     /// 300: 20): under MBBSEmu it ends at 20 (21 slots), and the differential sets that value
     /// here (T-040).
     pub monsbuf: u32,
+    /// `ROOMBUF`: the room cache holds `roombuf + 1` slots (`{Number of rooms to buffer in
+    /// memory? 2000}`). Silvermere keeps every room loaded; the default gives each of the
+    /// stock world's 3463 rooms a slot of its own. Only whether the start-up's walk over
+    /// every room leaves a slot empty is modelled.
+    pub roombuf: u32,
 }
 
 impl Default for BuffersConfig {
     fn default() -> Self {
-        Self { monsbuf: 300 }
+        Self {
+            monsbuf: 300,
+            roombuf: 4096,
+        }
     }
 }
 
@@ -234,7 +309,6 @@ impl Default for GameConfig {
             death_hp: -200,
             rng_seed: None,
             blank_lastname_allowed: false,
-            characters_per_account: 1,
             open_signup: true,
             addons: vec!["all".to_owned()],
             sec_create: 5,
@@ -292,11 +366,19 @@ impl Default for GameConfig {
             codec_of_twinks: 0,
             cleanup: CleanupConfig::default(),
             buffers: BuffersConfig::default(),
+            plus: PlusConfig::default(),
         }
     }
 }
 
 impl GameConfig {
+    /// Whether the add-on `name` is on: `addons` holds it, or holds `all`.
+    pub fn addon_enabled(&self, name: &str) -> bool {
+        self.addons
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("all") || a.eq_ignore_ascii_case(name))
+    }
+
     /// Checks every range; the error names the key and its range (the original
     /// refused out-of-range values).
     pub fn validate(&self) -> Result<(), String> {
@@ -311,12 +393,6 @@ impl GameConfig {
         }
         chk("inactive_secs", self.inactive_secs.into(), 60, 32000)?;
         chk("death_hp", self.death_hp.into(), -20000, 0)?;
-        chk(
-            "characters_per_account",
-            self.characters_per_account.into(),
-            1,
-            255,
-        )?;
         chk("sec_oth", self.sec_oth.into(), 1, 20000)?;
         chk("xtra_lvl", self.xtra_lvl.into(), 0, 16)?;
         chk("gang_exp", self.gang_exp.into(), 0, 32767)?;
@@ -338,6 +414,33 @@ impl GameConfig {
         )?;
         chk("inv_glo (entries)", self.inv_glo.len() as i64, 0, 10)?;
         chk("buffers.monsbuf", self.buffers.monsbuf.into(), 10, 32767)?;
+        chk("plus.desclen", self.plus.desclen.into(), 1, 10)?;
+        chk(
+            "plus.desc_copper",
+            self.plus.desc_copper.into(),
+            0,
+            1_000_000,
+        )?;
+        chk(
+            "plus.life_copper",
+            self.plus.life_copper.into(),
+            0,
+            99_999_999,
+        )?;
+        chk("plus.min_year", self.plus.min_year.into(), 1, 32_767)?;
+        chk("plus.start_age", self.plus.start_age.into(), 0, 500)?;
+        if self.plus.registry_labels.len() != 10 {
+            return Err(format!(
+                "game.plus.registry_labels has {} entries; allowed exactly 10",
+                self.plus.registry_labels.len()
+            ));
+        }
+        if self.plus.registry_prompts.len() != 10 {
+            return Err(format!(
+                "game.plus.registry_prompts has {} entries; allowed exactly 10",
+                self.plus.registry_prompts.len()
+            ));
+        }
         if self.cleanup.hour_minute().is_none() {
             return Err(format!(
                 "game.cleanup.at = {:?} is not a time; allowed \"HH:MM\", 00:00..=23:59",
@@ -357,5 +460,56 @@ impl GameConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // the shipped add-on's option records in WCCMMPLS.MSG (the stock package): DESCLEN 6,
+    // NEEDAPPR YES, DESCCOPP 0, COPPLIFE 10000, MINYEAR 1000, STARTAGE 17, and REGCOLR,
+    // REGDISP0-9 and REGPMPT0-9 as the vectors below. BUYLIFE is a credit price silvermere
+    // does not model, so the life purchase is off by default and offered by `buy_life`.
+    #[test]
+    fn plus_defaults_match_the_shipped_add_on_except_buy_life() {
+        let plus = PlusConfig::default();
+        assert_eq!(plus.desclen, 6);
+        assert!(plus.need_approval);
+        assert_eq!(plus.desc_copper, 0);
+        assert!(!plus.buy_life);
+        assert_eq!(plus.life_copper, 10_000);
+        assert_eq!(plus.min_year, 1_000);
+        assert_eq!(plus.start_age, 17);
+        assert_eq!(plus.registry_colour, "\u{1b}[0;36;40m");
+        assert_eq!(plus.registry_labels.len(), 10);
+        assert_eq!(plus.registry_prompts.len(), 10);
+        assert_eq!(plus.registry_labels[0], "\u{1b}[0m  \u{1b}[32mBirthplace: ");
+        assert_eq!(
+            plus.registry_prompts[9],
+            "\u{1b}[0m\n\u{1b}[32mClosing Statement: "
+        );
+    }
+
+    #[test]
+    fn plus_ranges_and_lists_are_rejected_not_clamped() {
+        let mut game = GameConfig::default();
+        game.plus.desclen = 11;
+        assert!(
+            game.validate().unwrap_err().contains("game.plus.desclen"),
+            "desclen"
+        );
+        game.plus.desclen = 6;
+        game.plus.registry_labels.pop();
+        assert!(
+            game.validate().unwrap_err().contains("exactly 10"),
+            "labels"
+        );
+        game.plus.registry_labels.push("x".into());
+        game.plus.registry_prompts.pop();
+        assert!(
+            game.validate().unwrap_err().contains("exactly 10"),
+            "prompts"
+        );
     }
 }

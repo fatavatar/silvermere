@@ -14,7 +14,8 @@
 //! - Key definitions ([`keys`]): 0x1E bytes per segment, v5 consecutive from FCR+0x110,
 //!   v6 through the key attribute table.
 //! - Data pages (`pages`): v5 logical page n is physical page n; v6 maps through the
-//!   PAT (`pat`) and only `'D'`/`'V'` pages count.
+//!   PAT (`pat`) and only `'D'`/`'V'` pages count. The walk starts at page 1: page 0 is
+//!   the FCR, whatever its byte 5 says.
 //!
 //! # Record order (the ordinal contract)
 //!
@@ -182,10 +183,10 @@ impl BtrieveFile {
             page: vec![0; page_length],
             scratch: Vec::new(),
             out: Vec::new(),
-            next_page: match self.header.version {
-                Version::V5 => 0,
-                Version::V6 => 1,
-            },
+            // Page 0 is the FCR in both versions. A v5 FCR's byte 5 can have the high bit
+            // that marks a data page, so the walk must not start there (MBBSEmu's
+            // `LoadBtrieveRecords` starts at page 1, "since the first page is the header").
+            next_page: 1,
             current_page: 0,
             page_offset: 0,
             slot: None,
@@ -286,19 +287,13 @@ impl BtrieveFile {
         let page_length = u64::from(self.header.page_length);
         let default_acs = match self.header.version {
             Version::V6 => {
-                if let Some(pat) = &mut self.pat {
-                    pat.find_blank_slots(&mut self.reader, &self.header)?;
-                }
                 // loadPAT: every 'A' page in the first PAT pair; the last one wins.
                 let mut pair = vec![0u8; 2 * usize::from(self.header.page_length)];
                 self.reader.read_at(2 * page_length, &mut pair)?;
                 let mut acs = None;
                 for page in pat::scan_first_pat(&pair, usize::from(self.header.page_length))? {
-                    let page = self
-                        .pat
-                        .as_ref()
-                        .map_or(u64::from(page), |pat| pat.physical(u64::from(page)));
-                    acs = self.acs_at_physical(page * page_length)?;
+                    acs =
+                        self.acs_at_physical(pat::physical_offset(page, self.header.page_length))?;
                 }
                 acs
             }

@@ -16,6 +16,7 @@ use crate::repo::active_monsters::ActiveMonsters;
 use crate::repo::bank_books::BankBooks;
 use crate::repo::characters::Characters;
 use crate::repo::classes::Classes;
+use crate::repo::descriptions::Descriptions;
 use crate::repo::evil_points::EvilPoints;
 use crate::repo::gangs::Gangs;
 use crate::repo::item_ownership::ItemOwnerships;
@@ -24,6 +25,7 @@ use crate::repo::messages::Messages;
 use crate::repo::monsters::{MonsterStates, Monsters};
 use crate::repo::profiles::Profiles;
 use crate::repo::races::Races;
+use crate::repo::registries::Registries;
 use crate::repo::rooms::{RoomStates, Rooms};
 use crate::repo::shops::{ShopStocks, Shops};
 use crate::repo::spells::Spells;
@@ -64,8 +66,11 @@ impl Db {
         Ok(db)
     }
 
-    /// Applies the backend's migrations (`sqlx::migrate!`), a no-op once applied.
+    /// Applies the backend's migrations (`sqlx::migrate!`), a no-op once applied. A database
+    /// an older build of this fork migrated has its fork migrations renumbered first
+    /// ([`crate::fork_migrations`]).
     pub async fn migrate(&self) -> Result<()> {
+        crate::fork_migrations::renumber(self).await?;
         self.dialect.migrator().run(&self.pool()).await?;
         Ok(())
     }
@@ -176,6 +181,14 @@ impl Db {
     pub fn profiles(&self) -> Profiles<'_> {
         Profiles::new(self)
     }
+    /// MajorMUD Plus descriptions.
+    pub fn descriptions(&self) -> Descriptions<'_> {
+        Descriptions::new(self)
+    }
+    /// MajorMUD Plus character registries.
+    pub fn registries(&self) -> Registries<'_> {
+        Registries::new(self)
+    }
     /// Evil points (`evilrec`).
     pub fn evil_points(&self) -> EvilPoints<'_> {
         EvilPoints::new(self)
@@ -199,6 +212,10 @@ impl Db {
     /// The events table.
     pub fn events(&self) -> Events<'_> {
         Events::new(self)
+    }
+    /// Bans, jail, mutes, IP bans and the closed realm.
+    pub fn moderation(&self) -> crate::repo::Moderation<'_> {
+        crate::repo::Moderation::new(self)
     }
 }
 
@@ -283,9 +300,10 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A throwaway database for tests: a temp SQLite file by default, or a private database
 /// on the PostgreSQL server named by `SILVERMERE_DATABASE_URL`, cloned from a template
-/// database migrated once per set of migrations (T-147). Migrated and empty when
-/// returned. The SQLite directory is removed on drop; a PostgreSQL database (or schema)
-/// is removed by [`TestDb::close`] (CI's server is discarded with the job).
+/// database migrated once per set of migrations (T-147). Empty when returned, and
+/// migrated except from [`TestDb::from_env_unmigrated`], which is for the tests of the
+/// migrations themselves. The SQLite directory is removed on drop; a PostgreSQL database
+/// (or schema) is removed by [`TestDb::close`] (CI's server is discarded with the job).
 #[derive(Debug)]
 pub struct TestDb {
     db: Arc<Db>,
@@ -310,6 +328,12 @@ enum Cleanup {
 impl TestDb {
     /// A fresh SQLite database in a temp directory.
     pub async fn sqlite_temp() -> Result<Self> {
+        Self::sqlite_temp_with(true).await
+    }
+
+    /// [`TestDb::sqlite_temp`] with the migrations optional: `false` leaves the database
+    /// empty, for the tests of the migrations themselves.
+    async fn sqlite_temp_with(migrate: bool) -> Result<Self> {
         let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "silvermere-test-{}-{}-{}",
@@ -322,7 +346,11 @@ impl TestDb {
         ));
         std::fs::create_dir_all(&dir).map_err(|e| DbError::Sqlx(sqlx::Error::Io(e)))?;
         let url = format!("sqlite://{}", dir.join("test.db").display());
-        let db = Db::connect_and_migrate(&url).await?;
+        let db = if migrate {
+            Db::connect_and_migrate(&url).await?
+        } else {
+            Db::connect(&url).await?
+        };
         Ok(Self {
             db: Arc::new(db),
             cleanup: Cleanup::Dir(dir),
@@ -331,6 +359,12 @@ impl TestDb {
 
     /// A fresh schema on the PostgreSQL at `base_url`.
     pub async fn postgres_schema(base_url: &str) -> Result<Self> {
+        Self::postgres_schema_with(base_url, true).await
+    }
+
+    /// [`TestDb::postgres_schema`] with the migrations optional: `false` leaves the
+    /// schema empty, for the tests of the migrations themselves.
+    async fn postgres_schema_with(base_url: &str, migrate: bool) -> Result<Self> {
         let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let schema = format!("t_{}_{}", std::process::id(), n);
         sqlx::any::install_default_drivers();
@@ -340,7 +374,11 @@ impl TestDb {
             .await?;
         admin.close().await?;
         let url = schema_url(base_url, &schema);
-        let db = Db::connect_and_migrate(&url).await?;
+        let db = if migrate {
+            Db::connect_and_migrate(&url).await?
+        } else {
+            Db::connect(&url).await?
+        };
         Ok(Self {
             db: Arc::new(db),
             cleanup: Cleanup::PgSchema {
@@ -405,6 +443,17 @@ impl TestDb {
                 Self::postgres_schema(&url).await
             }
             _ => Self::sqlite_temp().await,
+        }
+    }
+
+    /// [`TestDb::from_env_migrating`], but with no migration applied: for the tests
+    /// of the migrations themselves.
+    pub async fn from_env_unmigrated() -> Result<Self> {
+        match std::env::var("SILVERMERE_DATABASE_URL") {
+            Ok(url) if matches!(Dialect::from_url(&url), Ok(Dialect::Postgres)) => {
+                Self::postgres_schema_with(&url, false).await
+            }
+            _ => Self::sqlite_temp_with(false).await,
         }
     }
 

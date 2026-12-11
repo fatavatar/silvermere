@@ -311,6 +311,19 @@ fn game_channel(world: &mut World, id: SessionId, line: &CommandLine, ch: Channe
         s.output.push(refused);
         return Handled::Done;
     }
+    // a sysop's mute (silvermere's own)
+    if let Some(msg) = crate::moderation::muted(world, id) {
+        if let Some(s) = world.session_mut(id) {
+            s.output.push(msg);
+        }
+        return Handled::Done;
+    }
+    let Some(s) = world.session_mut(id) else {
+        return Handled::NotCommand;
+    };
+    let Some(plr) = s.character.as_mut() else {
+        return Handled::NotCommand;
+    };
     if plr.flags.contains(mask) {
         s.output.push(turned_off);
         return Handled::Done;
@@ -348,7 +361,8 @@ pub fn cmd_auction(world: &mut World, id: SessionId, _cmd: Cmd, line: &CommandLi
 }
 
 /// GLOBAL: no BBS global commands exist, so the line is not a command and goes on to speech, as
-/// in the original with none registered.
+/// in the original with none taking it; the line goes on without its first word (see
+/// `execute_input`).
 pub fn cmd_global(_world: &mut World, _id: SessionId, _cmd: Cmd, _line: &CommandLine) -> Handled {
     Handled::NotCommand
 }

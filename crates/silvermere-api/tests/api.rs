@@ -34,6 +34,12 @@ fn row(id: u16, slot: usize, first: &str, hidden: bool) -> WhoEntry {
         gang: String::new(),
         idle_secs: 7,
         hidden,
+        ip: Some(std::net::IpAddr::from([203, 0, 113, 7])),
+        account: Some(silvermere_types::ids::AccountId(i64::from(id))),
+        muted: false,
+        jailed: id == 2,
+        room: Some(silvermere_types::ids::RoomKey::new(1, 2140)),
+        room_name: "Town Square".into(),
     }
 }
 
@@ -87,7 +93,12 @@ fn harness() -> Harness {
         health: health.clone(),
         metrics: handle,
         world: Arc::new(common::FakeWorld::default()),
+        world_hold: Default::default(),
         backup: Arc::new(silvermere_api::NoBackups),
+        shutdown: Arc::new(silvermere_api::NoShutdown),
+        moderation: Arc::new(silvermere_api::NoModeration),
+        mods: Arc::new(silvermere_api::NoMods),
+        console: None,
         tokens: Arc::new(vec![
             Token::new("reader", "read-secret", &[Scope::Read]),
             Token::new("caster", "cast-secret", &[Scope::Write]),

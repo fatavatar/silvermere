@@ -19,6 +19,8 @@ use silvermere_types::ids::{AccountId, ItemNo, SessionId};
 use silvermere_types::records::Character;
 
 use crate::commands::sysop::{audit, leading_int};
+use crate::display::bank::display_users_bankbooks_to;
+use crate::display::sysop::{report_order, show_report};
 use crate::event_loop::{EngineOutput, PersistRequest};
 use crate::state::login::{key, show_menu};
 use crate::state::{Input, Outcome};
@@ -270,8 +272,13 @@ fn begin_user_xref(world: &mut World, id: SessionId, items: bool) {
 pub fn on_roster(world: &mut World, id: SessionId, chars: Vec<(AccountId, Character)>) {
     // T-088: the records queued since the store read stand for their rows
     let mut chars = crate::player::with_queued(world, chars);
-    if let Some(r) = world.sysop.reports.get_mut(&id) {
-        r.rows = Some(crate::display::sysop::report_order(chars));
+    if let Some(r) = world.sysop.reports.remove(&id) {
+        if world
+            .session(id)
+            .is_some_and(|s| s.state == SessionState::UserReport)
+        {
+            show_report(world, id, &r, report_order(chars));
+        }
         return;
     }
     if let Some(Job::Xref(x)) = world.sysop.jobs.get_mut(&id) {
@@ -281,6 +288,53 @@ pub fn on_roster(world: &mut World, id: SessionId, chars: Vec<(AccountId, Charac
                 .cmp(&b.1.userid.to_ascii_uppercase())
         });
         x.rows = Some(chars.into());
+    }
+}
+
+/// The store could not answer [`EngineOutput::Roster`]: a user check or a paged report
+/// returns to its prompt with the one error line. The check's job goes, and the H flag
+/// with it only when no other item check is still waiting for its roster. A failure that
+/// arrives after the check or report was cancelled, with no newer request waiting,
+/// changes nothing; one for a state a newer request has re-entered aborts that request, as
+/// a stale success would, and the player retries.
+pub fn on_roster_failed(world: &mut World, id: SessionId) {
+    if matches!(world.sysop.jobs.get(&id), Some(Job::Xref(_)))
+        && let Some(Job::Xref(x)) = world.sysop.jobs.remove(&id)
+    {
+        if x.items
+            && !world
+                .sysop
+                .jobs
+                .values()
+                .any(|j| matches!(j, Job::Xref(other) if other.items))
+        {
+            world.sysop.item_check_running = false;
+        }
+        let waiting = world.session(id).is_some_and(|s| {
+            matches!(
+                s.state,
+                SessionState::SysopMenu(SysopStep::XrefUsers | SysopStep::XrefItems)
+            )
+        });
+        if waiting {
+            // the check's progress line has no line end
+            push(world, id, Msg::Backspace);
+            push(world, id, Msg::StoreReadFailed);
+            push(world, id, Msg::SysopMenuPromptBare);
+            set_state(world, id, SessionState::SysopMenu(SysopStep::Menu));
+        }
+        return;
+    }
+    if world.sysop.reports.remove(&id).is_some()
+        && world
+            .session(id)
+            .is_some_and(|s| s.state == SessionState::UserReport)
+    {
+        push(world, id, Msg::StoreReadFailed);
+        set_state(world, id, SessionState::Playing);
+        if let Some(s) = world.session_mut(id) {
+            s.push_prompt();
+        }
     }
 }
 
@@ -308,25 +362,32 @@ pub fn on_tick(world: &mut World) {
             .is_none_or(|s| s.state != SessionState::UserReport)
         {
             world.sysop.reports.remove(&id);
-            continue;
         }
-        // the whole remaining list in one tick, as the polls between two ticks would
-        while crate::display::sysop::next_reported_user(world, id) {}
-    }
-    let ids: Vec<(SessionId, (u8, SessionId))> =
-        world.sysop.info.iter().map(|(k, v)| (*k, *v)).collect();
-    for (id, (part, shown)) in ids {
-        god_info_part(world, id, part, shown);
     }
 }
 
-/// The GOD user INFO display, one part a poll: the spells and the powers, the profile,
-/// the abilities, then the prompt. The bank books of part 0 are not shown:
-/// `display_users_bankbooks` writes to its own player (TODO(T-042)).
+/// The polls since the last tick: each GOD user INFO display is shown to its end, one part
+/// a poll (after the TOPTEN lists, as the game's per-poll routine takes them).
+pub fn page_god_info(world: &mut World) {
+    let ids: Vec<SessionId> = world.sysop.info.keys().copied().collect();
+    for id in ids {
+        // the four parts, then the display is over
+        for _ in 0..4 {
+            let Some(&(part, shown)) = world.sysop.info.get(&id) else {
+                break;
+            };
+            god_info_part(world, id, part, shown);
+        }
+    }
+}
+
+/// The GOD user INFO display, one part a poll: the bank books, the spells and the
+/// powers, the profile, the abilities, then the prompt.
 fn god_info_part(world: &mut World, id: SessionId, part: u8, shown: SessionId) {
     use silvermere_types::enums::CommandCode as Cmd;
     match part {
         0 => {
+            display_users_bankbooks_to(world, shown, id);
             crate::display::spells::display_users_spells(world, shown, id, Cmd::Spells);
             crate::display::spells::display_users_spells(world, shown, id, Cmd::Powers);
         }

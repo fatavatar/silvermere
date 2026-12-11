@@ -47,6 +47,9 @@ pub enum Reason {
 /// Session task -> engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
+    /// The address the connection comes from (an IPv4-mapped IPv6 address as IPv4). Sent
+    /// once, first, when the socket knows it.
+    Peer(std::net::IpAddr),
     /// An rlogin connection ([`crate::rlogin`]): who the trusted client says is calling.
     /// Sent once, just before `Connected`.
     Rlogin(RloginHello),
@@ -62,6 +65,15 @@ pub enum SessionEvent {
     Key(u8),
     /// The client reported its window size (columns, rows).
     Naws(u16, u16),
+    /// The client agreed to GMCP (`true`) or turned it off (`false`); only when
+    /// [`crate::SessionConfig::gmcp`] offers it.
+    Gmcp(bool),
+    /// A GMCP message from the client: `Package.Name`, then optional JSON after a space
+    /// (UTF-8, unchecked).
+    GmcpMessage(Vec<u8>),
+    /// The client accepted a requested character set (`IBM437`, `UTF-8`), or rejected the
+    /// request (`None`); only when [`crate::SessionConfig::charset`] offers CHARSET.
+    Charset(Option<Vec<u8>>),
     /// The session is gone; no further events follow for this id.
     Disconnect(Reason),
 }
@@ -81,6 +93,16 @@ pub enum SessionCommand {
     /// The engine has run the last `Line`: input typed behind it may be taken now (until
     /// then, or a short timeout, it waits unechoed; see `session_task::LINE_HOLD`).
     LineDone,
+    /// A line typed for the player by a sysop watching him ([`crate::Screens`]): it reaches
+    /// the engine as if he had typed it, with no echo on his screen. In character mode it goes
+    /// as keys, Enter last.
+    Inject(Vec<u8>),
+    /// A GMCP message for the client (`Package.Name json`, UTF-8), framed as `IAC SB GMCP ...
+    /// IAC SE`. Dropped unless the client agreed to GMCP.
+    Gmcp(Vec<u8>),
+    /// Ask the client to read the text as this character set from now on (`UTF-8` after
+    /// `SET UTF8 ON`). Dropped unless the client agreed to CHARSET.
+    Charset(Vec<u8>),
     /// Flush queued output, then close.
     Close,
 }

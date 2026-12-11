@@ -95,18 +95,18 @@ pub async fn create_character(url: &str, name: &str) {
         ("E", "choose your race"),
         ("1", "choose your class"),
         ("1", r"Lawful\?"),
-        ("N", "Given name"),
-        ("", "Family name"),
+        ("N", "Given Name"),
+        ("", "Family Name"),
         ("Stonebrook", "Strength"),
         ("50", "Intellect"),
         ("", "Willpower"),
         ("", "Agility"),
         ("", "Health"),
         ("50", "Charm"),
-        ("", "Hair length"),
-        ("", "Hair colour"),
-        ("", "Eye colour"),
-        ("", r"SAVE or QUIT"),
+        ("", "Hair Length"),
+        ("", "Hair Colour"),
+        ("", "Eye Colour"),
+        ("", "Exit: SAVE"),
         ("", PROMPT),
     ] {
         c.send_line(line).await.unwrap();
@@ -407,7 +407,7 @@ pub async fn tick(r: &silvermere::Running, n: u32) {
 }
 
 /// `text` as a regex that matches it literally.
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         if r"\.+*?()|[]{}^$#&-~".contains(ch) {

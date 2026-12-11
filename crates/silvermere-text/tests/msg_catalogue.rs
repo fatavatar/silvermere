@@ -31,7 +31,7 @@ const CAPTURED_GREETING: &[u8] =
 // SHA-256 of the generated document, so a hand edit is noticed. Regenerate it with
 // tools/msgconv/README.md and update this.
 const SHA_CONFIG_DEFAULTS: &str =
-    "2681048e1ba467f6a1d831a603ec1aea2f2fab59c150cc8e4a25a206e94c1e01";
+    "0932f63e1c97bcce3dd1265a9c5c33ce317c9bf09f9a9d379dc0c69361473cf2";
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -661,6 +661,7 @@ fn menu_screens_from_the_stock_package_equal_the_capture() {
             race_change: None,
             sysop: false,
             tournament: false,
+            plus: false,
         },
     );
     assert_eq!(menu, CAPTURED_MENU);
@@ -707,6 +708,7 @@ fn menu_screens_show_the_realms_text() {
             race_change: None,
             sysop: true,
             tournament: false,
+            plus: false,
         },
     );
     let mut want = b"{Our Realm} v1.11p\r\n".to_vec();

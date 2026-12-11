@@ -47,23 +47,10 @@ pub fn render_into(out: &mut Vec<u8>, msg: &Msg, palette: Palette) {
 /// and wrapping are [`finish`]'s. A moved entry ([`crate::package::MOVED_KEYS`]) takes its
 /// template from the installed package text.
 pub fn prf(msg: &Msg, palette: Palette) -> Vec<u8> {
-    let mut out = Vec::new();
     if let Some(pieces) = moved_pieces(msg) {
-        for piece in pieces {
-            match piece {
-                TemplatePiece::Text(t) => cp437::encode_into(&mut out, t),
-                TemplatePiece::Ansi(name) => {
-                    out.extend_from_slice(ansi::by_name(name).unwrap_or_default())
-                }
-                TemplatePiece::Colour(row) => {
-                    out.extend_from_slice(Colour::new(*row, palette).prefix())
-                }
-                // the package's templates take no argument (checked when loaded)
-                TemplatePiece::Arg(_) => {}
-            }
-        }
-        return out;
+        return moved_prf(msg, pieces, palette);
     }
+    let mut out = Vec::new();
     let mut arg = String::new();
     for piece in msg.pieces() {
         match piece {
@@ -85,16 +72,54 @@ pub(crate) fn moved_pieces(msg: &Msg) -> Option<&'static [TemplatePiece]> {
     crate::package::installed()?.catalogue_pieces(msg.key())
 }
 
-/// The host's part for the module's text: if-ANSI strings resolved to their ANSI half, every
-/// line end normalised to `\r\n`, then word wrap at `wrap_width` if given. The prompt
-/// (T-020) and other raw text go through this too.
+/// The argument indices of `msg`, in the order its package template's `%s`/`%c` take them.
+pub(crate) fn moved_arg_indices(msg: &Msg) -> Vec<usize> {
+    msg.pieces()
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Arg(index) => Some(*index),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A moved entry's text with its package template and `msg`'s arguments.
+fn moved_prf(msg: &Msg, pieces: &[TemplatePiece], palette: Palette) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut args = moved_arg_indices(msg).into_iter();
+    let mut arg = String::new();
+    for piece in pieces {
+        match piece {
+            TemplatePiece::Text(t) => cp437::encode_into(&mut out, t),
+            TemplatePiece::Ansi(name) => {
+                out.extend_from_slice(ansi::by_name(name).unwrap_or_default())
+            }
+            TemplatePiece::Colour(row) => {
+                out.extend_from_slice(Colour::new(*row, palette).prefix())
+            }
+            TemplatePiece::Arg(_) => {
+                if let Some(index) = args.next() {
+                    arg.clear();
+                    msg.write_arg(index, &mut arg);
+                    cp437::encode_into(&mut out, &arg);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The host's part for the module's text: if-ANSI strings resolved to their ANSI half, word
+/// wrap at `wrap_width` if given, then every line end normalised to `\r\n`. The wrap comes
+/// first: to the host only CR ended a line, and a bare LF did not start the column again.
+/// The prompt (T-020) and other raw text go through this too.
 pub fn finish(prf: &[u8], wrap_width: Option<u8>) -> Vec<u8> {
     let resolved = resolve_if_ansi(prf);
-    let normalised = normalise_line_ends(&resolved);
-    match wrap_width {
-        Some(width) => wrap(&normalised, width),
-        None => normalised,
-    }
+    let wrapped = match wrap_width {
+        Some(width) => wrap(&resolved, width),
+        None => resolved,
+    };
+    normalise_line_ends(&wrapped)
 }
 
 /// The host's `FormatNewLineCarriageReturn`: `\r\n` stays, `\n\r` becomes one `\r\n`, a
@@ -133,6 +158,22 @@ mod tests {
         assert_eq!(normalise_line_ends(b"\r\n\r\n"), b"\r\n\r\n");
     }
 
+    // a bare LF is the host's soft CR: it ends the line, unless the line was broken since
+    // it started, when it is a space
+    #[test]
+    fn a_bare_lf_is_the_soft_cr() {
+        let text = format!("{} I\ncan heal\n", "a".repeat(70));
+        assert_eq!(
+            finish(text.as_bytes(), Some(79)),
+            format!("{} I\r\ncan heal\r\n", "a".repeat(70)).into_bytes()
+        );
+        let text = format!("{} I can heal\nmore\n", "a".repeat(70));
+        assert_eq!(
+            finish(text.as_bytes(), Some(79)),
+            format!("{} I can\r\nheal more ", "a".repeat(70)).into_bytes()
+        );
+    }
+
     // ANSI_CLRLINE, then "You gain 13 experience." and a line end
     #[test]
     fn clrline_message_bytes() {
@@ -162,5 +203,20 @@ mod tests {
     fn finish_resolves_raw_if_ansi() {
         let raw = b"\x1B[[\x1B[1;31m| \x08 \x08 \x08 \x08]Hi\r";
         assert_eq!(finish(raw, None), b"\x1B[1;31mHi\r\n");
+    }
+
+    // a package screen takes the arguments its catalogue entry keeps
+    #[test]
+    fn moved_templates_take_their_arguments() {
+        let pieces =
+            crate::catalogue::parse_template("plus_main_menu", "Synthetic Plus v{version}\r")
+                .unwrap();
+        let msg = Msg::PlusMainMenu {
+            version: "1.0e-WG3NT (Feb 17 2005 11:12:51)".to_string(),
+        };
+        assert_eq!(
+            moved_prf(&msg, &pieces, Palette::default()),
+            b"Synthetic Plus v1.0e-WG3NT (Feb 17 2005 11:12:51)\r"
+        );
     }
 }

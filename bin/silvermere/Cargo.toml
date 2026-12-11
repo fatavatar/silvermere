@@ -25,7 +25,9 @@ silvermere-net.workspace = true
 silvermere-site.workspace = true
 silvermere-text.workspace = true
 silvermere-types.workspace = true
+silvermere-web.workspace = true
 anyhow.workspace = true
+axum.workspace = true
 clap.workspace = true
 figment.workspace = true
 jiff.workspace = true
@@ -38,14 +40,17 @@ serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 toml.workspace = true
+tower.workspace = true
 toml_edit.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+silvermere-rules.workspace = true
 silvermere-testkit.workspace = true
 metrics-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "all"
@@ -56,3 +61,9 @@ path = "tests/all.rs"
 [[test]]
 name = "metrics_recorder"
 path = "tests/metrics_recorder.rs"
+
+# Installs MajorMUD Plus's long text into the process-wide package text first, so it needs a
+# process of its own like the metrics recorder.
+[[test]]
+name = "plus_screens"
+path = "tests/plus_screens.rs"

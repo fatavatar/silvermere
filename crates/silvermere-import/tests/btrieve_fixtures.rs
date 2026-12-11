@@ -196,6 +196,20 @@ fn patched(name: &str, at: usize, with: &[u8]) -> Result<BtrieveFile, BtrieveErr
     open_bytes(name, data)
 }
 
+// A v5 file's first page is its FCR, never a data page, even when FCR byte 5 has the high
+// bit that marks a data page (a BBS's WCCUSER2.DAT had 0xFB there). Reading it as one
+// yielded a blank record first and, the header's count reached a record early, dropped
+// the file's last record. MBBSEmu's `LoadBtrieveRecords` starts at page 1.
+#[test]
+fn v5_fcr_page_is_never_read_as_data() {
+    let mut plain = open("MBBSEMU.DAT");
+    let expected = all_records(&mut plain);
+    let fcr_byte_5 = bytes("MBBSEMU.DAT")[5];
+    let mut file = patched("MBBSEMU.DAT", 5, &[fcr_byte_5 | 0x80]).unwrap();
+    assert_eq!(file.header.version, Version::V5);
+    assert_eq!(all_records(&mut file), expected);
+}
+
 // BtrieveDatabase.cc:86 validateDatabase: `FC\0\0` is v6.
 #[test]
 fn v6_magic_branch() {

@@ -83,6 +83,9 @@ impl Default for SiteCfg {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdminCfg {
+    /// The admin API may listen on an address other computers reach. Off: a non-loopback
+    /// `server.admin_bind` refuses to start, token or not.
+    pub allow_remote: bool,
     /// `[[admin.tokens]]`; none means no `/v1` call can authenticate, and a
     /// non-loopback `server.admin_bind` refuses to start.
     pub tokens: Vec<TokenCfg>,
@@ -183,6 +186,13 @@ pub struct ServerCfg {
     pub rlogin_bind: String,
     /// The addresses allowed to use `rlogin_bind`. Empty: loopback only.
     pub rlogin_trusted: Vec<String>,
+    /// Web pages listen address (`silvermere_web`): the documentation, the FAQ and the
+    /// settings editor. Empty: off.
+    pub web_bind: String,
+    /// More host names the web pages answer to (a reverse proxy's public name, the
+    /// computer's name on the network), besides `localhost`, the loopback addresses and
+    /// the `web_bind` address.
+    pub web_hosts: Vec<String>,
 }
 
 /// `[net]`.
@@ -193,12 +203,29 @@ pub struct NetCfg {
     /// without typing a line before it is closed; 0 turns the timeout off. Once logged
     /// in, `game.inactive_secs` applies instead.
     pub login_timeout_secs: u32,
+    /// Seconds a connection may go without any traffic before TCP keepalive probes check
+    /// that the other end is still there; one that does not answer is dropped about a
+    /// minute later. 0 turns the probes off.
+    pub keepalive_secs: u32,
+    /// When an account that is already logged on logs in again with the right password,
+    /// offer to disconnect the other connection instead of refusing.
+    pub login_takeover: bool,
+    /// Offer GMCP to telnet clients (room data for Mudlet's mapper, health and mana for its
+    /// gauges). Clients that do not know it decline it.
+    pub gmcp: bool,
+    /// Tell telnet clients the text's character set (telnet CHARSET), so clients like
+    /// Mudlet switch to CP437 by themselves. Clients that do not know it decline it.
+    pub charset_negotiation: bool,
 }
 
 impl Default for NetCfg {
     fn default() -> Self {
         Self {
             login_timeout_secs: 300,
+            keepalive_secs: 60,
+            login_takeover: true,
+            gmcp: true,
+            charset_negotiation: true,
         }
     }
 }
@@ -320,6 +347,8 @@ impl Default for ServerCfg {
             max_sessions: 256,
             rlogin_bind: String::new(),
             rlogin_trusted: Vec::new(),
+            web_bind: "127.0.0.1:8088".into(),
+            web_hosts: Vec::new(),
         }
     }
 }
@@ -351,6 +380,20 @@ pub struct Overrides {
     pub config_file: Option<PathBuf>,
     /// Flag-layer TOML lines such as `game.death_hp = -5` (highest precedence).
     pub flag_lines: Vec<String>,
+}
+
+/// The data directory flag and the overrides of this process's command line, for what
+/// reads the settings file again while the server runs (the web settings editor).
+static INVOCATION: std::sync::OnceLock<(Option<PathBuf>, Overrides)> = std::sync::OnceLock::new();
+
+/// Remembers the command line's data directory flag and overrides; the first call wins.
+pub fn remember_invocation(data_dir_flag: Option<&Path>, ov: &Overrides) {
+    let _ = INVOCATION.set((data_dir_flag.map(Path::to_path_buf), ov.clone()));
+}
+
+/// What [`remember_invocation`] was given, if it was called.
+pub fn invocation() -> Option<&'static (Option<PathBuf>, Overrides)> {
+    INVOCATION.get()
 }
 
 /// Parses `SILVERMERE_ADMIN_TOKENS`. serde_json quotes the offending value, which may be a
@@ -541,6 +584,12 @@ impl Config {
                 format!("server.rlogin_bind = {rlogin:?} is not a host:port address ({e})")
             })?;
         }
+        let web = &self.server.web_bind;
+        if !web.is_empty() {
+            web.parse::<SocketAddr>().map_err(|e| {
+                format!("server.web_bind = {web:?} is not a host:port address ({e})")
+            })?;
+        }
         for ip in &self.server.rlogin_trusted {
             ip.parse::<std::net::IpAddr>().map_err(|e| {
                 format!("server.rlogin_trusted entry {ip:?} is not an IP address ({e})")
@@ -550,6 +599,12 @@ impl Config {
             return Err(format!(
                 "server.max_sessions = {} is out of range; allowed 1..=100000",
                 self.server.max_sessions
+            ));
+        }
+        let ka = self.net.keepalive_secs;
+        if ka != 0 && !(10..=7200).contains(&ka) {
+            return Err(format!(
+                "net.keepalive_secs = {ka} is out of range; allowed 0 (off) or 10..=7200"
             ));
         }
         let b = &self.backup;
@@ -703,6 +758,18 @@ mod tests {
             !msg.contains("98765") && msg.contains("admin.tokens"),
             "{msg}"
         );
+    }
+
+    /// #49: `game.characters_per_account` is gone; a file that still sets it, even to a value
+    /// the old range refused, loads and the key is ignored.
+    #[test]
+    fn a_settings_file_with_the_removed_characters_per_account_still_loads() {
+        for v in ["1", "2", "0"] {
+            let text = format!("[game]\ncharacters_per_account = {v}\nmax_top = 20\n");
+            let cfg = Config::check_file_text(&text).unwrap();
+            assert_eq!(cfg.game.max_top, 20);
+            assert!(!cfg.to_toml().unwrap().contains("characters_per_account"));
+        }
     }
 
     /// T-150: a settings file from before `[backup]` existed (an upgraded install) gets the
