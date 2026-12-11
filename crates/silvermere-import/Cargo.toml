@@ -17,6 +17,7 @@ silvermere-auth.workspace = true
 silvermere-db.workspace = true
 silvermere-text.workspace = true
 silvermere-types.workspace = true
+jetdb.workspace = true
 jiff.workspace = true
 miniz_oxide.workspace = true
 serde.workspace = true

@@ -92,7 +92,7 @@ Periods (`Periods::from_config`): energy `sec_energy` 5, medium `sec_med` 3, slo
 `sec_slow` 30 (restock on every 21st slow run, `RESTOCK_SLOW` 20), monster creation
 `sec_create` 5, save `sec_oth` rounded down to whole minutes with a floor of 60
 (the stock `WCCMMUD.MSG` value of 160 gives 120), inactivity
-`inactive_secs` 3600. Timed exits arm a one-shot `ExitRevert`.
+`inactive_secs` 3600. Exit changes wait in one queue (`Scheduler::exits`); each `ExitRevert` timer works on its head.
 
 ## Sessions
 
@@ -182,9 +182,11 @@ Later engine cards fill bodies; none edits `lib.rs`, `state.rs` or `commands/mod
 
 `bin`'s login gate (`bin/silvermere/src/gate.rs`) opens every connection in the engine
 at once but sends its lines to `silvermere-auth`'s dialogue until the user is logged in;
-then it reads the account's character and sends `EngineInput::LoggedIn`; a record the
-engine queued for the account and the store may not have written yet wins over that read
-(`World::queued_characters`, T-075). From there:
+then it reads the account's character, kept profile and kept evil points and sends
+`EngineInput::LoggedIn`; a record the engine queued for the account and the store may not
+have written yet wins over that read (`World::queued_characters`, T-075), and a kept
+record already in the world wins over the gate's (`docs/engine/player-record.md`). From
+there:
 
 | State | Input | What happens |
 |---|---|---|

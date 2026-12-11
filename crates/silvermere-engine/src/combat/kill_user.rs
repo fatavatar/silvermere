@@ -17,6 +17,8 @@ use silvermere_types::sizes::NWORN;
 
 use super::{cleanup_when_user_leaves, item_ability, item_has, player, player_mut, room_of};
 use crate::event_loop::{EchoMode, EngineOutput};
+use crate::items::equip::unequip_apply_item_abilities;
+use crate::items::inventory::update_weight_carried;
 use crate::items::limited::{self, Holder};
 use crate::items::room_items::{dispose_of_item_in_room, dispose_of_item_in_trail};
 use crate::player::profile::{self, Retire};
@@ -101,6 +103,13 @@ pub fn check_kill_user(world: &mut World, id: SessionId) -> KillOutcome {
         tracing::info!(target: "audit", ?id, name = %plr.firstname, "User {} has been killed.", plr.firstname);
     }
     crate::metrics::death();
+    world.outbox.push(crate::event_loop::EngineOutput::Event(
+        crate::event_loop::GameEvent::Death {
+            id,
+            name: plr.firstname.clone(),
+            room: key,
+        },
+    ));
     cleanup_when_user_leaves(world, id);
     if let Some(s) = world.session_mut(id) {
         s.party.dragging = None;
@@ -277,7 +286,14 @@ pub fn check_kill_user(world: &mut World, id: SessionId) -> KillOutcome {
             p.keyuses[i] = -2;
         }
     }
-    // the worn items and the weapon come off
+    // the worn items and the weapon come off, and with them their abilities
+    let (worn, weapon) =
+        player(world, id).map_or(([ItemNo(0); NWORN], ItemNo(0)), |p| (p.worn, p.weapon));
+    for n in worn.into_iter().chain([weapon]).filter(|n| n.0 != 0) {
+        if let Some(itm) = world.items.get(&n).cloned() {
+            unequip_apply_item_abilities(world, id, &itm);
+        }
+    }
     if let Some(p) = player_mut(world, id) {
         p.worn = [ItemNo(0); NWORN];
         p.wornuses = [-1; NWORN];
@@ -291,12 +307,7 @@ pub fn check_kill_user(world: &mut World, id: SessionId) -> KillOutcome {
     if lives > 0 {
         // awake in the death room, full strength
         if let Some(mut c) = world.session_mut(id).and_then(|s| s.character.take()) {
-            c.wgt = c
-                .items
-                .iter()
-                .filter_map(|n| world.items.get(n))
-                .map(|itm| itm.weight.max(0) as u16)
-                .fold(0u16, u16::saturating_add);
+            update_weight_carried(world, &mut c);
             c.hp = c.maxhp;
             c.mana = c.maxmana as i16;
             c.map = deathmap;

@@ -5,7 +5,7 @@
 //! in order, and one task works through them:
 //!
 //! - `PersistRequest::Character` goes to the persistence worker as `Write::Character`,
-//!   keyed by the account's character row (`characters_per_account` is 1); the first save
+//!   keyed by the account's character row (an account has one character); the first save
 //!   of a new character inserts the row directly, since the worker only updates
 //!   (`docs/engine/player-record.md`, "Persistence").
 //! - `DeleteCharacter` flushes the worker, then deletes the row (`delete_player`).
@@ -28,7 +28,7 @@
 //!   and markup, which STOCK, UNSTOCK and MARKUP change) flushes the worker, then rewrites
 //!   the shop with its stock.
 //! - `GangQuery` reads the characters a gang command needs that are not in the game:
-//!   the gang's members lowest experience first, or one by first name;
+//!   the gang's members highest experience first, or one by first name;
 //!   the answer goes back as `EngineInput::Custom` running `gangs::on_query_answer`.
 //!
 //! - `DeleteGang` goes to the worker as `Write::GangDelete`. `CleanupScan` (the daily
@@ -51,6 +51,11 @@
 //! flush and the same read would give. They read only characters (and accounts, which
 //! are written directly), so the room, monster and shop writes queued before them do not
 //! change their answer, and over a slow database a name check does not wait for them.
+//!
+//! A read that fails is answered as well: `Failure` is computed before `handle` takes
+//! the job, and the error branch sends the waiting state its failure answer, so no state
+//! waits for an answer that is never coming. Cleanup and account deletion answer through
+//! the same table rather than sending their own.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,6 +64,7 @@ use std::sync::mpsc;
 use silvermere_db::Db;
 use silvermere_db::persist::{Persist, Write};
 use silvermere_db::repo::CharacterRow;
+use silvermere_engine::display::sysop::report_order;
 use silvermere_engine::gangs::{self, GangAnswer, GangQuery};
 use silvermere_engine::session::{self, AccountScan};
 use silvermere_engine::state::newchar::validate_name;
@@ -84,6 +90,27 @@ pub enum Job {
         id: SessionId,
         game: Option<Box<silvermere_types::config::GameConfig>>,
     },
+    DescriptionLookup {
+        id: SessionId,
+        name: String,
+    },
+    DescriptionListing {
+        id: SessionId,
+    },
+    RegistryLoad {
+        id: SessionId,
+        name: String,
+        seq: u64,
+    },
+    RegistryLookup {
+        id: SessionId,
+        name: String,
+        command: bool,
+    },
+    RegistryListing {
+        id: SessionId,
+        from: char,
+    },
     GangQuery {
         id: SessionId,
         query: GangQuery,
@@ -93,6 +120,71 @@ pub enum Job {
     AccountDeleteScan {
         account: AccountId,
     },
+}
+
+/// What a failed job owes the state that waits for it, computed before `handle` consumes
+/// the job. The failure answer goes back on the engine channel, so no wait is left for an
+/// answer that is never coming.
+enum Failure {
+    NameCheck(SessionId),
+    Roster(SessionId),
+    Gang(SessionId, GangQuery),
+    Cleanup,
+    AccountDelete(AccountId),
+}
+
+impl Failure {
+    /// The failure answer `job` owes, or `None` for a write, `Reload`, and the add-on
+    /// reads, which answer their own failures.
+    fn of(job: &Job) -> Option<Self> {
+        match job {
+            Job::NameCheck { id, .. } => Some(Self::NameCheck(*id)),
+            Job::Roster { id } => Some(Self::Roster(*id)),
+            Job::GangQuery { id, query } => Some(Self::Gang(*id, query.clone())),
+            Job::CleanupScan => Some(Self::Cleanup),
+            Job::AccountDeleteScan { account } => Some(Self::AccountDelete(*account)),
+            Job::Persist(_)
+            | Job::Reload { .. }
+            | Job::DescriptionLookup { .. }
+            | Job::DescriptionListing { .. }
+            | Job::RegistryLoad { .. }
+            | Job::RegistryLookup { .. }
+            | Job::RegistryListing { .. } => None,
+        }
+    }
+
+    /// The engine input that gives the waiting state its failure answer.
+    fn answer(self, e: &silvermere_db::DbError) -> EngineInput {
+        let message = e.to_string();
+        match self {
+            Self::NameCheck(id) => EngineInput::Custom {
+                session: Some(id),
+                run: Box::new(move |w| validate_name::on_check_failed(w, id)),
+            },
+            Self::Roster(id) => EngineInput::Custom {
+                session: Some(id),
+                run: Box::new(move |w| {
+                    silvermere_engine::state::sysop_menu::on_roster_failed(w, id);
+                }),
+            },
+            Self::Gang(id, query) => EngineInput::Custom {
+                session: Some(id),
+                run: Box::new(move |w| {
+                    gangs::on_query_answer(w, id, query, GangAnswer::Failed(message));
+                }),
+            },
+            Self::Cleanup => EngineInput::Custom {
+                session: None,
+                run: Box::new(silvermere_engine::cleanup::on_scan_failed),
+            },
+            Self::AccountDelete(account) => EngineInput::Custom {
+                session: None,
+                run: Box::new(move |w| {
+                    session::on_account_scan(w, account, AccountScan::Failed(message));
+                }),
+            },
+        }
+    }
 }
 
 /// Runs until every sender of `jobs` is gone (the bridge stops at `EngineOutput::Stopped`),
@@ -119,6 +211,7 @@ pub async fn run(
             job,
             Job::Persist(PersistRequest::Character { .. } | PersistRequest::DeleteCharacter { .. })
         );
+        let failure = Failure::of(&job);
         match handle(&db, &persist, &mut rows, &to_engine, job).await {
             Ok(()) => {
                 written += u64::from(character);
@@ -129,6 +222,9 @@ pub async fn run(
             }
             Err(e) => {
                 tracing::error!(%e, "persistence request failed");
+                if let Some(f) = failure {
+                    let _ = to_engine.send(f.answer(&e));
+                }
                 if character {
                     acking = false;
                 }
@@ -282,6 +378,18 @@ async fn handle(
                 })
                 .await?;
         }
+        Job::Persist(PersistRequest::Description { account, record }) => {
+            db.descriptions().put(account, &record).await?;
+        }
+        Job::Persist(PersistRequest::DeleteDescription { account }) => {
+            db.descriptions().delete(account).await?;
+        }
+        Job::Persist(PersistRequest::Registry { firstname, record }) => {
+            db.registries().put(&firstname, &record).await?;
+        }
+        Job::Persist(PersistRequest::DeleteRegistry { firstname }) => {
+            db.registries().delete(&firstname).await?;
+        }
         Job::Persist(PersistRequest::EvilPoints { account, record }) => {
             persist.send(Write::EvilPoints { account, record }).await?;
         }
@@ -291,6 +399,23 @@ async fn handle(
         Job::Persist(PersistRequest::Flush) => persist.flush().await?,
         Job::Persist(PersistRequest::DeleteEvilPoints(a)) => {
             persist.send(Write::EvilPointsDelete(a)).await?;
+        }
+        Job::Persist(PersistRequest::LiftSanction {
+            account,
+            kind,
+            until,
+        }) => {
+            // the engine names the kind and the end it held; neither can be out of range
+            let until = until.map(|u| jiff::Timestamp::from_second(u).ok());
+            match (silvermere_db::repo::SanctionKind::parse(kind), until) {
+                (Some(kind), None) => {
+                    db.moderation().lift_if(account, kind, None).await?;
+                }
+                (Some(kind), Some(Some(u))) => {
+                    db.moderation().lift_if(account, kind, Some(u)).await?;
+                }
+                _ => tracing::warn!(account = account.0, kind, "sanction to lift not understood"),
+            }
         }
         Job::Persist(PersistRequest::DeleteProfile(a)) => {
             persist.flush().await?;
@@ -352,8 +477,107 @@ async fn handle(
             let _ = to_engine.send(EngineInput::Custom {
                 session: Some(id),
                 run: Box::new(move |w| match game {
-                    Some(g) => w.config = *g,
+                    // The startup-only keys (`game.addons`, `[game.plus]`, the scheduler's
+                    // periods and caches) cannot change under a running game: keep the
+                    // running values, as the web's Apply now already does.
+                    Some(g) => w.config = crate::web::keep_startup_values(*g, &w.config),
                     None => tracing::warn!("SYSOP RELOAD: the configuration did not load"),
+                }),
+            });
+        }
+        Job::DescriptionLookup { id, name } => {
+            let found = match db.accounts().by_username(&name).await {
+                Ok(Some(account)) => match db.descriptions().get(account.id).await {
+                    Ok(description) => description.map(|d| (account.id, d)),
+                    Err(e) => {
+                        tracing::error!(%e, "MajorMUD Plus description read failed");
+                        None
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::error!(%e, "MajorMUD Plus account lookup failed");
+                    None
+                }
+            };
+            let _ = to_engine.send(EngineInput::Custom {
+                session: Some(id),
+                run: Box::new(move |w| {
+                    silvermere_engine::state::plus::sysop::on_description_lookup(
+                        w, id, &name, found,
+                    );
+                }),
+            });
+        }
+        Job::DescriptionListing { id } => {
+            let names = match db.descriptions().unapproved_usernames().await {
+                Ok(names) => names,
+                Err(e) => {
+                    tracing::error!(%e, "MajorMUD Plus description listing failed");
+                    Vec::new()
+                }
+            };
+            let _ = to_engine.send(EngineInput::Custom {
+                session: Some(id),
+                run: Box::new(move |w| {
+                    silvermere_engine::state::plus::sysop::on_description_listing(w, id, names);
+                }),
+            });
+        }
+        Job::RegistryLoad { id, name, seq } => {
+            // An error is not an empty row: answer the wait without opening an editor on
+            // a default draft, which a save would write over the stored registry.
+            let answer = db.registries().get(&name).await;
+            let _ = to_engine.send(EngineInput::Custom {
+                session: Some(id),
+                run: Box::new(move |w| match answer {
+                    Ok(registry) => silvermere_engine::state::plus::registry::on_load(
+                        w, id, &name, registry, seq,
+                    ),
+                    Err(e) => {
+                        tracing::error!(%e, "MajorMUD Plus registry load failed");
+                        silvermere_engine::state::plus::registry::on_load_failed(w, id, &name, seq);
+                    }
+                }),
+            });
+        }
+        Job::RegistryLookup { id, name, command } => {
+            let found = match by_first_name(db, persist, &name).await {
+                Ok(Some(row)) => match db.registries().get(&row.character.firstname).await {
+                    Ok(registry) => Some((row.character, registry)),
+                    Err(e) => {
+                        tracing::error!(%e, "MajorMUD Plus registry read failed");
+                        Some((row.character, None))
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::error!(%e, "MajorMUD Plus registry name lookup failed");
+                    None
+                }
+            };
+            let _ = to_engine.send(EngineInput::Custom {
+                session: Some(id),
+                run: Box::new(move |w| {
+                    silvermere_engine::state::plus::registry::on_lookup(
+                        w, id, &name, found, command,
+                    );
+                }),
+            });
+        }
+        Job::RegistryListing { id, from } => {
+            let names = db
+                .registries()
+                .names_from(&from.to_string())
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!(%e, "MajorMUD Plus registry listing failed");
+                    Vec::new()
+                });
+            let _ = to_engine.send(EngineInput::Custom {
+                session: Some(id),
+                run: Box::new(move |w| {
+                    silvermere_engine::state::plus::registry::on_listing(w, id, names);
                 }),
             });
         }
@@ -371,14 +595,14 @@ async fn handle(
         }
         Job::GangQuery { id, query } => {
             let answer = match &query {
-                GangQuery::Members { gang } => {
-                    let mut rows: Vec<_> = all_characters(db, persist)
+                // every character: the walk counts the other gangs' records too
+                GangQuery::Members { .. } => {
+                    let rows = all_characters(db, persist)
                         .await?
                         .into_iter()
-                        .filter(|r| r.character.gang.eq_ignore_ascii_case(gang))
+                        .map(|r| (r.account, r.character))
                         .collect();
-                    rows.sort_by_key(|r| (r.character.exp, r.id));
-                    GangAnswer::Members(rows.into_iter().map(|r| r.character).collect())
+                    GangAnswer::Members(report_order(rows))
                 }
                 GangQuery::Offline { name, .. } => GangAnswer::Offline(
                     by_first_name(db, persist, name)
@@ -392,56 +616,30 @@ async fn handle(
             });
         }
         Job::CleanupScan => {
-            let scan = async {
-                let rows: Vec<_> = all_characters(db, persist)
-                    .await?
-                    .into_iter()
-                    .map(|r| (r.account, r.character))
-                    .collect();
-                Ok::<_, silvermere_db::DbError>(rows)
-            };
-            match scan.await {
-                Ok(rows) => {
-                    let _ = to_engine.send(EngineInput::Custom {
-                        session: None,
-                        run: Box::new(move |w| {
-                            silvermere_engine::cleanup::on_scan(w, rows);
-                        }),
-                    });
-                }
-                Err(e) => {
-                    // the run must not wait for an answer that never comes
-                    let _ = to_engine.send(EngineInput::Custom {
-                        session: None,
-                        run: Box::new(silvermere_engine::cleanup::on_scan_failed),
-                    });
-                    return Err(e);
-                }
-            }
+            let rows: Vec<_> = all_characters(db, persist)
+                .await?
+                .into_iter()
+                .map(|r| (r.account, r.character))
+                .collect();
+            let _ = to_engine.send(EngineInput::Custom {
+                session: None,
+                run: Box::new(move |w| {
+                    silvermere_engine::cleanup::on_scan(w, rows);
+                }),
+            });
         }
         Job::AccountDeleteScan { account } => {
-            let scan = async {
-                // accounts are written directly, never queued
-                if db.accounts().get(account).await?.is_none() {
-                    return Ok(AccountScan::NoAccount);
-                }
+            // accounts are written directly, never queued
+            let answer = if db.accounts().get(account).await?.is_none() {
+                AccountScan::NoAccount
+            } else {
                 let stored = by_account(db, persist, account).await?;
-                Ok::<_, silvermere_db::DbError>(AccountScan::Found(
-                    stored.map(|r| Box::new(r.character)),
-                ))
+                AccountScan::Found(stored.map(|r| Box::new(r.character)))
             };
-            let (answer, failed) = match scan.await {
-                Ok(a) => (a, None),
-                Err(e) => (AccountScan::Failed(e.to_string()), Some(e)),
-            };
-            // the request must not wait for an answer that never comes
             let _ = to_engine.send(EngineInput::Custom {
                 session: None,
                 run: Box::new(move |w| session::on_account_scan(w, account, answer)),
             });
-            if let Some(e) = failed {
-                return Err(e);
-            }
         }
         Job::Persist(PersistRequest::DeleteAccount(account)) => {
             persist.flush().await?;

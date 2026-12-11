@@ -14,13 +14,14 @@ database, asks for a sysop account if there is none, then serves.
 | [`service`](#silvermere-service) | install or remove the systemd service | n/a |
 | [`config`](#silvermere-config) | show and change `silvermere.toml` | yes (a running server reads it at start) |
 | [`account`](#silvermere-account) | create accounts, change passwords, grant roles | yes |
+| [`character`](#silvermere-character) | make a finished character for an account | no, it refuses |
 | [`import`](#silvermere-import) | import legacy world files | no, it refuses |
 | [`backup`](#silvermere-backup) | write a consistent copy of the database | yes |
 | [`restore`](#silvermere-restore) | put a backup back | no, it refuses |
 | [`migrate`](#silvermere-migrate) | apply schema migrations | no, it refuses |
 | [`overlay`](#silvermere-overlay) | apply content overlays | `check` yes; `apply` no, it refuses |
 | [`admin token`](#silvermere-admin-token) | make admin API tokens | yes |
-| [`sysop`](#silvermere-sysop) | sysop commands over the admin API | needs one running |
+| [`sysop`](#silvermere-sysop) | sysop commands over the admin API: who, broadcast, kick, ban, jail, mute, close the realm, shutdown | needs one running |
 | [`healthcheck`](#silvermere-healthcheck) | probe the admin API's `/healthz` | needs one running |
 
 ## Global flags
@@ -155,23 +156,60 @@ silvermere account delete <NAME> [--yes]
 | `account list` | list accounts |
 | `account delete <NAME>` | delete an account; `--yes` skips the question. With a server running it goes through the admin API, which needs an `admin` token in the config |
 
+## `silvermere character`
+
+Make a finished character for an existing account without playing through creation: a test
+or staff character at any level, with its stats and gear. Stop the server first: it refuses
+while one runs on the store, since a running server would save its own copy over it.
+
+```
+silvermere character create <ACCOUNT> --name <NAME> --race <RACE> --class <CLASS> [OPTIONS]
+```
+
+| Flag | Meaning |
+|---|---|
+| `<ACCOUNT>` | the account, made first with `silvermere account create` |
+| `--name <NAME>` | the first name: letters only, at most 10, not a game command or a monster's name |
+| `--last <LAST>` | the last name: letters only, at most 18 (default none) |
+| `--race <RACE>` | the race, by name (or the start of one) or number |
+| `--class <CLASS>` | the class, by name (or the start of one) or number |
+| `--level <LEVEL>` | the level, 1 to 255 (default 1); the experience is exactly what reaches it |
+| `--stat <STAT=N>` | a stat, such as `strength=90` (`strength`, `intellect`, `willpower`, `agility`, `health`, `charm`, or their first three letters); repeat it; a stat not given is the race's maximum, and each must be within the race's range |
+| `--item <ITEM>` | an item by exact name, the start of one, or number: put in the pack, then worn or wielded through the game's own WEAR and WIELD, so the class, race and slot rules hold; repeat it. Limited items are refused (give those in the game with `SYSOP SUMMON`) |
+| `--gold <GOLD>` | gold crowns in hand (default 0); coins weigh (three to a unit of weight), and gold the pack cannot take after the gear is refused |
+| `--replace` | replace the account's character if it has one |
+
+The character is made as the game makes one (the race's starting values, the class title),
+then given the level, the stats (every character point spent), the hit points of each level
+rolled at their highest, and the gear. It prints the result and what became of each item.
+Roles are the account's: for a sysop test character with the developer commands,
+
+```bash
+echo secret | silvermere account create tester --sysop --password-stdin
+silvermere account grant tester DEBUG
+silvermere character create tester --name Tester --race Human --class Warrior --level 70 \
+    --item stormhammer --item "aegis shield" --item "mithril chainmail hauberk" \
+    --item "starsteel greathelm" --item "starsteel plate boots" --gold 500
+```
+
 ## `silvermere import`
 
 Import legacy world files into the database. With no argument it downloads the stock 1.11p
 distribution once and imports it. Details: [import.md](import.md).
 
 ```
-silvermere import [OPTIONS] [ZIP|DIR]
+silvermere import [OPTIONS] [ZIP|DIR|FILE.mdb]
 ```
 
 | Flag | Meaning |
 |---|---|
-| `[ZIP\|DIR]` | a `.zip` or directory holding the `WCC*.VIR` files and `WCCUPDAT.DAT`, such as the MBBSEmu package; works offline |
+| `[ZIP\|DIR\|FILE.mdb]` | a `.zip` or directory holding the `WCC*.VIR` files and `WCCUPDAT.DAT`, such as the MBBSEmu package; works offline. Or a Nightmare Redux database (`.mdb`, such as MudRev's), applied over the stock world ([import.md](import.md#nightmare-redux-databases)) |
 | `--from <DIR\|ZIP>` | directory or `.zip` holding the same files |
 | `--download` | download the stock distribution again, replacing the cached copy, and import it |
 | `--live` | read a running realm's `WCC*.DAT` files and import its players; needs `--from` |
 | `--map-files <MAP_FILES>` | the room files, in order (comma separated) |
 | `--overwrite-assets` | replace the files already in `<data_dir>/assets/` |
+| `--plus <DIR\|ZIP>` | replace the stock package's MajorMUD Plus `WCCMMPLS.MSG` in `<data_dir>/assets/` with another edition's copy |
 | `--dry-run` | decode and count only; write nothing |
 | `--json <OUT>` | also write the decoded records as `OUT/<TABLE>.jsonl` |
 | `--content-only` | write content tables only; leave state untouched |
@@ -222,6 +260,41 @@ silvermere site build [--database-url <URL>]
 | Command | Meaning |
 |---|---|
 | `site build` | write the web site, and the MajorMUD Explorer database, to `data/site/` from the world as it is now; safe while the server runs (which builds it too, each time it starts) |
+
+## `silvermere mod`
+
+Nightmare Redux mod packs: an `.mdb`, a `.zip` as the mod was posted, or a folder of `.mdb`
+files. Details: [mods.md](mods.md).
+
+```
+silvermere mod show [--readme] <PACK>
+silvermere mod apply [--dry-run] [--skip-existing] [--only <TABLES>] [--file <NAME>]... [--no-backup] [--fields] [--json] <PACK>
+silvermere mod list [--json]
+silvermere mod report [--fields] [--json] <ID>
+silvermere mod undo [--force] [--no-backup] [--json] <ID>
+```
+
+| Command and flag | Meaning |
+|---|---|
+| `mod show` | the pack's files, the NMR version and data files each came from, the rows per table and the readmes; reads nothing else |
+| `--readme` | print the readmes too |
+| `mod apply` | back up, write the pack in one transaction and have the running game take it; a reload the game refuses is rolled back. Prints the report |
+| `--dry-run` | work it out against the world and print what would change; write nothing |
+| `--skip-existing` | add only the records the world lacks (NMR's "Existing Records: Skip") |
+| `--only <TABLES>` | only these tables, comma separated: `rooms`, `items`, `monsters`, `spells`, `classes`, `races`, `shops`, `messages`, `text_blocks`, `actions` |
+| `--file <NAME>` | only this file of a zip or folder of several (repeat for more); by default every `.mdb` but those with `undo` in the name, in name order |
+| `--no-backup` | do not back up first (a stopped server only) |
+| `--fields` | list the fields each record changes, before and after |
+| `--json` | print the record as JSON |
+| `mod list` | the mods applied, newest first, with what became of each |
+| `mod report` | one mod's report: every step, every record it changed |
+| `mod undo` | put back what a mod changed: the records it added are removed, the ones it changed get their earlier values back |
+| `--force` | undo even where a later mod changed the same records |
+
+With a server running on the database, `apply` and `undo` go through its admin API and need
+an `admin` token (`SILVERMERE_ADMIN_TOKEN`); with none, they write the database and the
+server takes the world at its next start. Exit status 1 when a mod is refused, fails or is
+rolled back.
 
 ## `silvermere backup`
 
@@ -282,17 +355,106 @@ silvermere admin token list
 
 ## `silvermere sysop`
 
-Sysop commands over the admin API of a running server: `sysop who`, `sysop broadcast <MESSAGE>`
-and `sysop reload-world`. **Not implemented yet:** each prints `not implemented yet` and exits
-with status 2. The same three actions are admin API routes (`GET /v1/who`, `POST /v1/broadcast`,
-`POST /v1/reload-world`; see [admin-api.md](admin-api.md)), and in the game `SYSOP` lists the
-sysop commands ([sysop.md](sysop.md)).
+Sysop commands on a running server, over its admin API on `server.admin_bind`. Details:
+[admin-api.md](admin-api.md). In the game, `SYSOP` lists the sysop commands
+([sysop.md](sysop.md)).
 
 ```
 silvermere sysop who
 silvermere sysop broadcast <MESSAGE>
 silvermere sysop reload-world
+silvermere sysop shutdown [--in <DURATION>] [MESSAGE]
+silvermere sysop shutdown --cancel
+silvermere sysop restart [--in <DURATION>] [MESSAGE]
+silvermere sysop restart --cancel
+silvermere sysop kick <PLAYER> [REASON]
+silvermere sysop tell <PLAYER> <MESSAGE>
+silvermere sysop mute <PLAYER> [--for <DURATION>] [REASON]
+silvermere sysop unmute <PLAYER>
+silvermere sysop jail <PLAYER> [--for <DURATION>] [REASON]
+silvermere sysop release <PLAYER>
+silvermere sysop ban <PLAYER> [--for <DURATION>] [REASON]
+silvermere sysop unban <PLAYER>
+silvermere sysop ban-ip <NETWORK> [--for <DURATION>] [REASON]
+silvermere sysop unban-ip <NETWORK>
+silvermere sysop moderation
+silvermere sysop backup
+silvermere sysop realm close [REASON]
+silvermere sysop realm open
+silvermere sysop spectate <PLAYER> [--type]
+silvermere sysop type <PLAYER> [LINE]...
+silvermere sysop game <WORDS>...
+silvermere sysop --json <SUBCOMMAND>
 ```
+
+| Subcommand | What it does | Route | Scope |
+|---|---|---|---|
+| `sysop who` | lists the players in the game: name, class, race, level, gang and idle time | `GET /v1/who` | `read` |
+| `sysop broadcast <MESSAGE>` | sends one line to every player in the game and says how many were told | `POST /v1/broadcast` | `write` |
+| `sysop reload-world` | reads the static world tables again from the database, with nobody disconnected | `POST /v1/reload-world` | `write` |
+| `sysop shutdown [MESSAGE]` | stops the server after warning the players in the game (when it is planned, then at 1 hour, 30, 15, 10, 5, 2 and 1 minutes, 30 and 10 seconds before), every character saved; `MESSAGE` goes with each warning. A second call replaces the plan | `POST /v1/shutdown` | `admin` |
+| `sysop shutdown --cancel` | calls the planned shutdown off and tells the players | `DELETE /v1/shutdown` | `admin` |
+| `sysop restart [MESSAGE]` | as `shutdown`, then a backup, and the server starts again in the same process: systemd and Docker see it keep running. Refused when the settings would not load or the program file does not run ([admin-api.md](admin-api.md#post-v1restart)) | `POST /v1/restart` | `admin` |
+| `sysop restart --cancel` | calls the planned restart off and tells the players | `DELETE /v1/restart` | `admin` |
+| `sysop kick <PLAYER> [REASON]` | disconnects the player, saved as a logoff saves (no hang-up penalty), telling him why | `POST /v1/players/{name}/kick` | `admin` |
+| `sysop tell <PLAYER> <MESSAGE>` | `The sysop tells you: ...` to one player, in the game or at the menus | `POST /v1/players/{name}/tell` | `write` |
+| `sysop mute <PLAYER>` | no gossip or auction until it ends or is lifted | `PUT /v1/players/{name}/mute` | `admin` |
+| `sysop unmute <PLAYER>` | lifts the mute | `DELETE /v1/players/{name}/mute` | `admin` |
+| `sysop jail <PLAYER>` | moves the player to the jail room and holds him there: no walking, recall or teleport out. When it ends he is moved to town | `PUT /v1/players/{name}/jail` | `admin` |
+| `sysop release <PLAYER>` | lets the player out of jail, to town | `DELETE /v1/players/{name}/jail` | `admin` |
+| `sysop ban <PLAYER>` | refuses his logins with the reason and the end; a player in the game is disconnected, saved. Not for BBS door accounts | `PUT /v1/players/{name}/ban` | `admin` |
+| `sysop unban <PLAYER>` | lifts the ban | `DELETE /v1/players/{name}/ban` | `admin` |
+| `sysop ban-ip <NETWORK>` | refuses telnet connections from an address or CIDR block (`203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`) before the login screen, and disconnects the players in the realm who came from it, saved; the rlogin door is never checked | `POST /v1/ip-bans` | `admin` |
+| `sysop unban-ip <NETWORK>` | lifts the ban of the address or block | `DELETE /v1/ip-bans` | `admin` |
+| `sysop moderation` | lists the bans, jails and mutes in force, the IP bans, and whether the realm is closed | `GET /v1/moderation` | `read` |
+| `sysop backup` | takes a backup now on the running server, as a scheduled one (pruned to `backup.keep`, the after-backup command run); `silvermere backup` does the same from the outside | `POST /v1/backup` | `admin` |
+| `sysop realm close [REASON]` | only sysops may log in; every other player is told, saved and disconnected. It stays closed across restarts | `POST /v1/realm/close` | `admin` |
+| `sysop realm open` | everyone may log in again | `POST /v1/realm/open` | `admin` |
+| `sysop spectate <PLAYER>` | shows the player's screen as they see it, live, until they leave (Ctrl-C to stop); they are not told. With `--type`, each line you type goes to the game as theirs, and nothing on their screen shows it | `GET /v1/players/{name}/screen` | `admin` |
+| `sysop type <PLAYER> [LINE]...` | types one line for the player (none: Enter) | `POST /v1/players/{name}/input` | `admin` |
+| `sysop game <WORDS>...` | runs one of the game's own `SYSOP` commands outside the game and prints its answer: `game list users`, `game god Lars info`, `game speak "back in 5"` (`SYSOP` may be left out). Those that need your character in the realm are refused: `GOTO`, `SUMMON`, `EXPRESS_TRAIN`, `MAP`, `RESET`, `REPORT USERS`, `REPORT NOTOPTEN`, `LIST GANG` ([sysop.md](sysop.md#sub-commands)) | `POST /v1/sysop` | `admin` |
+
+| Flag | Meaning |
+|---|---|
+| `--json` | print the server's JSON answer as it came, for scripts |
+| `--in <DURATION>` | with `shutdown` and `restart`: how long until the stop: `90s`, `5m`, `1h`, `1h30m` or a number of seconds, at most a day (default `5m`) |
+| `--cancel` | with `shutdown` and `restart`: call off the planned shutdown or restart instead |
+| `--for <DURATION>` | with `mute`, `jail`, `ban` and `ban-ip`: how long: `30m`, `12h`, `7d`, `1d12h` or a number of seconds; without it, until lifted |
+| `--type` | with `spectate`: each line read from the terminal is typed for the player |
+
+`<PLAYER>` is a character's first name or an account's username, ignoring case; the sanction
+is stored, so it holds for a player who is not connected from his next login. The reason is
+told to the player (an IP ban's is kept for the sysops only). Details:
+[admin-api.md](admin-api.md#moderation).
+
+After the stop, the systemd service stays stopped until `systemctl start silvermere`; Docker's
+`restart: unless-stopped` starts it again at once. To upgrade under the service: plan the
+shutdown, replace the program once it has stopped, start it
+([admin-api.md](admin-api.md#post-v1shutdown)).
+
+The command sends a token whose secret the config holds: `SILVERMERE_ADMIN_TOKEN` (the same
+value the server was started with), or a `token` in `[[admin.tokens]]`. A token stored only as
+its `sha256` cannot be sent. An `admin` token is used when there is one (`sysop who` then lists
+hidden sysops too), else one with the scope in the table.
+
+Exit 0 with the answer on stdout; exit 1 with one line on stderr when no server is running on
+`server.admin_bind`, the config has no usable token, or the server refuses the call.
+
+## `silvermere web`
+
+The web pages without a server. Details: [web.md](web.md).
+
+```
+silvermere web export <DIR> [--base <BASE>]
+```
+
+| Subcommand | What it does |
+|---|---|
+| `web export <DIR>` | write the documentation pages as static files into `DIR` (made if missing), for a public copy; the settings page is the reference of every key |
+
+| Flag | Meaning |
+|---|---|
+| `--base <BASE>` | the path the copy is served under, such as `/silvermere` for a project site (default: the root) |
 
 ## `silvermere healthcheck`
 

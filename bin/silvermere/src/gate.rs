@@ -51,6 +51,19 @@ pub enum GateEvent {
 pub enum GateControl {
     /// `R` at the BBS menu shim: run the dialogue on this connection again.
     ReturnToLogin(ConnId),
+    /// A login is taking this account over (`net.login_takeover`): close the connection
+    /// logged on to it, as a hang-up would.
+    Evict(AccountId),
+}
+
+/// The login service's [`Evict`](silvermere_auth::login::Evict): asks the gate to close
+/// the connection that holds the account.
+pub struct GateEvict(pub mpsc::UnboundedSender<GateControl>);
+
+impl silvermere_auth::login::Evict for GateEvict {
+    fn evict(&self, account: AccountId) {
+        let _ = self.0.send(GateControl::Evict(account));
+    }
 }
 
 /// The net crate's connection number, as the engine's [`ConnId`].
@@ -67,6 +80,8 @@ struct Conn {
     account: Option<AccountId>,
     /// The caller an rlogin client named; the connection never sees the dialogue.
     rlogin: Option<RloginHello>,
+    /// The address the connection comes from.
+    peer: Option<std::net::IpAddr>,
 }
 
 /// Everything the gate needs besides its channels.
@@ -74,9 +89,14 @@ pub struct GateDeps {
     pub service: Arc<Service>,
     pub db: Arc<Db>,
     pub config: LoginConfig,
+    /// Whether MajorMUD Plus is on (`game.addons` at start-up): its registry is read at
+    /// login only then, so a login without the add-on leaves the session to read on demand.
+    pub plus: bool,
     /// How long the dialogue waits for a line before closing the connection; `None` for
     /// no limit (`net.login_timeout_secs = 0`).
     pub login_timeout: Option<std::time::Duration>,
+    /// The IP bans: a telnet login that finishes after its address was banned is closed.
+    pub ip_filter: Option<Arc<dyn silvermere_net::IpFilter>>,
 }
 
 /// Runs the gate until the transport side closes.
@@ -98,7 +118,7 @@ pub async fn run(
                     return;
                 }
             }
-            Some((cid, login)) = done.recv() => {
+            Some((cid, mut login)) = done.recv() => {
                 let Some(conn) = conns.get_mut(&cid) else {
                     // the connection went away while the character was loading: nobody will
                     // ever log this account off
@@ -106,27 +126,43 @@ pub async fn run(
                     continue;
                 };
                 conn.login = None;
-                conn.account = Some(login.account.id);
-                if events_out.send((conn.net, GateEvent::LoggedIn(login))).await.is_err() {
-                    return;
-                }
-            }
-            Some(GateControl::ReturnToLogin(cid)) = control.recv() => {
-                let Some(conn) = conns.get_mut(&cid) else { continue };
-                if let Some(id) = conn.account.take() {
-                    deps.service.online().release(id);
-                }
-                if conn.rlogin.is_some() {
-                    // back to the BBS that sent the caller, not to a password prompt
+                // banned while at the login prompt (the ban closes those already in the realm)
+                if conn.rlogin.is_none()
+                    && let (Some(filter), Some(peer)) = (&deps.ip_filter, conn.peer)
+                    && filter.refuses(peer)
+                {
+                    tracing::info!(%peer, "login from a banned address closed");
+                    deps.service.online().release(login.account.id);
                     if let Some(tx) = &conn.tx {
                         let _ = tx.try_send(SessionCommand::Close);
                     }
                     continue;
                 }
-                if let Some(tx) = conn.tx.clone() {
-                    conn.login = Some(spawn_login(cid, tx, deps.clone(), done_tx.clone()));
+                conn.account = Some(login.account.id);
+                login.peer = conn.peer;
+                if events_out.send((conn.net, GateEvent::LoggedIn(login))).await.is_err() {
+                    return;
                 }
             }
+            Some(ctl) = control.recv() => match ctl {
+                GateControl::Evict(id) => evict(&conns, id),
+                GateControl::ReturnToLogin(cid) => {
+                    let Some(conn) = conns.get_mut(&cid) else { continue };
+                    if let Some(id) = conn.account.take() {
+                        deps.service.online().release(id);
+                    }
+                    if conn.rlogin.is_some() {
+                        // back to the BBS that sent the caller, not to a password prompt
+                        if let Some(tx) = &conn.tx {
+                            let _ = tx.try_send(SessionCommand::Close);
+                        }
+                        continue;
+                    }
+                    if let Some(tx) = conn.tx.clone() {
+                        conn.login = Some(spawn_login(cid, tx, deps.clone(), done_tx.clone()));
+                    }
+                }
+            },
             ev = net.recv() => {
                 let Some((net_id, ev)) = ev else { return };
                 // The transport registers a connection before its first event; take
@@ -138,7 +174,7 @@ pub async fn run(
                 }
                 let cid = conn_id(net_id);
                 let conn = conns.entry(cid).or_insert_with(|| Conn {
-                    net: net_id, tx: None, login: None, account: None, rlogin: None,
+                    net: net_id, tx: None, login: None, account: None, rlogin: None, peer: None,
                 });
                 match ev {
                     SessionEvent::Line(bytes) => {
@@ -158,6 +194,9 @@ pub async fn run(
                     }
                     SessionEvent::Rlogin(hello) => {
                         conn.rlogin = Some(hello);
+                    }
+                    SessionEvent::Peer(ip) => {
+                        conn.peer = Some(ip);
                     }
                     SessionEvent::Connected(caps) => {
                         if let Some(tx) = conn.tx.clone() {
@@ -191,6 +230,29 @@ pub async fn run(
     }
 }
 
+/// Closes the connection logged on to `account` for a takeover: it is told why, then
+/// closed as a hang-up would close it. The account is released when its `Disconnect`
+/// comes back, which is what the takeover waits for.
+fn evict(conns: &HashMap<ConnId, Conn>, account: AccountId) {
+    let held = conns.values().find(|c| c.account == Some(account));
+    let Some(tx) = held.and_then(|c| c.tx.as_ref()) else {
+        // not logged on through a connection the gate knows (its character may still be
+        // loading): the takeover times out and says so
+        tracing::info!(
+            account = account.0,
+            "takeover: no connection holds the account"
+        );
+        return;
+    };
+    tracing::info!(
+        account = account.0,
+        "takeover: closing the account's other connection"
+    );
+    let text = silvermere_text::cp437::encode(&AuthMsg::TakenOver.text());
+    let _ = tx.try_send(SessionCommand::Write(text));
+    let _ = tx.try_send(SessionCommand::Close);
+}
+
 /// Keeps a new connection's command sender and passes it on to the output bridge.
 fn register(
     conns: &mut HashMap<ConnId, Conn>,
@@ -203,6 +265,7 @@ fn register(
         login: None,
         account: None,
         rlogin: None,
+        peer: None,
     });
     conn.tx = Some(tx.clone());
     registry_out.send((net_id, tx)).is_ok()
@@ -274,7 +337,7 @@ async fn login_task(
                 return;
             };
             let id = account.id;
-            match login_for(&deps.db, account).await {
+            match login_for(&deps.db, account, deps.plus).await {
                 Ok(login) => {
                     if done.send((cid, Box::new(login))).is_err() {
                         deps.service.online().release(id);
@@ -322,7 +385,7 @@ async fn rlogin_task(
         }
     };
     let id = account.id;
-    match login_for(&deps.db, account).await {
+    match login_for(&deps.db, account, deps.plus).await {
         Ok(login) => {
             if done.send((cid, Box::new(login))).is_err() {
                 deps.service.online().release(id);
@@ -351,6 +414,23 @@ async fn rlogin_account(
     for _ in 0..2 {
         match deps.service.trusted_login(user).await? {
             Ok(account) => return Ok(Some(*account)),
+            Err(Refusal::AlreadyOnline) if deps.config.takeover => {
+                return match ask_takeover(cid, tx, lines, deps).await {
+                    None => Ok(None),
+                    Some(false) => refuse(tx, AuthMsg::DuplicateLogin).await,
+                    Some(true) => match deps.service.trusted_take_over(user).await? {
+                        Ok(account) => Ok(Some(*account)),
+                        Err(Refusal::AlreadyOnline) => refuse(tx, AuthMsg::TakeoverFailed).await,
+                        Err(Refusal::Locked { minutes }) => {
+                            refuse(tx, AuthMsg::AccountLocked { minutes }).await
+                        }
+                        Err(Refusal::RealmClosed(reason)) => {
+                            refuse(tx, AuthMsg::realm_closed(&reason)).await
+                        }
+                        Err(_) => refuse(tx, AuthMsg::RloginRefused).await,
+                    },
+                };
+            }
             Err(Refusal::AlreadyOnline) => return refuse(tx, AuthMsg::DuplicateLogin).await,
             Err(Refusal::Locked { minutes }) => {
                 return refuse(tx, AuthMsg::AccountLocked { minutes }).await;
@@ -359,7 +439,16 @@ async fn rlogin_account(
                 tracing::info!(?cid, user, "rlogin named an account without the door flag");
                 return refuse(tx, AuthMsg::RloginRefused).await;
             }
+            Err(Refusal::RealmClosed(reason)) => {
+                return refuse(tx, AuthMsg::realm_closed(&reason)).await;
+            }
+            // the door's callers are never banned here: the BBS manages its own users
+            Err(Refusal::Banned(_)) => return refuse(tx, AuthMsg::RloginRefused).await,
             Err(Refusal::InvalidCredentials | Refusal::NoPassword) => {}
+        }
+        // a first visit while the realm is closed: no new account
+        if let Some(reason) = deps.service.realm().closed() {
+            return refuse(tx, AuthMsg::realm_closed(&reason)).await;
         }
         if !deps.config.open_signup {
             return refuse(tx, AuthMsg::SignupClosed).await;
@@ -421,6 +510,40 @@ async fn ask_sex(
     }
 }
 
+/// The takeover question for a door caller whose account is already logged on
+/// (`net.login_takeover`): `Some(true)` for Y, `Some(false)` for N, `None` when the caller
+/// left or idled out.
+async fn ask_takeover(
+    cid: ConnId,
+    tx: &mpsc::Sender<SessionCommand>,
+    lines: &mut mpsc::UnboundedReceiver<String>,
+    deps: &GateDeps,
+) -> Option<bool> {
+    let mut msg = AuthMsg::TakeoverPrompt;
+    loop {
+        if !apply(tx, vec![Output::Text(msg)]).await {
+            return None;
+        }
+        let line = match deps.login_timeout {
+            Some(limit) => match tokio::time::timeout(limit, lines.recv()).await {
+                Ok(line) => line,
+                Err(_) => {
+                    tracing::info!(?cid, "rlogin takeover question idle too long; closing");
+                    let _ = tx.send(SessionCommand::Close).await;
+                    return None;
+                }
+            },
+            None => lines.recv().await,
+        }?;
+        let _ = tx.send(SessionCommand::LineDone).await;
+        match line.trim().chars().next().map(|c| c.to_ascii_uppercase()) {
+            Some('Y') => return Some(true),
+            Some('N') => return Some(false),
+            _ => msg = AuthMsg::TakeoverQuestion,
+        }
+    }
+}
+
 /// Sends `msg` and closes; nothing was claimed.
 async fn refuse(
     tx: &mpsc::Sender<SessionCommand>,
@@ -430,13 +553,30 @@ async fn refuse(
     Ok(None)
 }
 
-/// The engine's view of a logged-in account, with its character.
-async fn login_for(db: &Db, account: Account) -> anyhow::Result<Login> {
-    let character = db
-        .characters()
-        .by_account(account.id)
-        .await?
-        .map(|row| Box::new(row.character));
+/// The engine's view of a logged-in account, with its character and kept records.
+async fn login_for(db: &Db, account: Account, plus: bool) -> anyhow::Result<Login> {
+    // The four reads are independent, so they run concurrently (`sanctions` follows).
+    // The profile and evil points are read even with no character: `create_player`
+    // restores the account's next character from them (`newchar::begin`). The
+    // description is the add-on's login gate read.
+    let characters = db.characters();
+    let profiles = db.profiles();
+    let evil_repo = db.evil_points();
+    let descriptions = db.descriptions();
+    let (character, profile, evil_points, description) = tokio::try_join!(
+        characters.by_account(account.id),
+        profiles.get(account.id),
+        evil_repo.get(account.id),
+        descriptions.get(account.id),
+    )?;
+    let character = character.map(|row| Box::new(row.character));
+    // the registry is read with the character only when the add-on is on; otherwise the
+    // session leaves it unloaded, so `None` is never mistaken for "no row" if it needs one
+    let registry = match character.as_deref() {
+        Some(character) if plus => db.registries().get(&character.firstname).await?,
+        _ => None,
+    };
+    let registry_loaded = plus && character.is_some();
     Ok(Login {
         account: AccountRef {
             id: account.id,
@@ -446,15 +586,46 @@ async fn login_for(db: &Db, account: Account) -> anyhow::Result<Login> {
             sex: account.sex.as_byte(),
         },
         character,
+        profile,
+        evil_points,
+        description,
+        registry,
+        registry_loaded,
         may_gossip: has_permission(&account, Perm::Gossip),
         may_auction: has_permission(&account, Perm::Auction),
         sysop_keys: sysop_keys(&account),
+        peer: None,
+        sanctions: sanctions(db, account.id).await?,
     })
+}
+
+/// The sysop's mute and jail on `account`: a mute in force, and the jail even when it has
+/// ended, so the next entry to the realm lets the player out.
+async fn sanctions(
+    db: &Db,
+    account: AccountId,
+) -> anyhow::Result<silvermere_engine::moderation::Sanctions> {
+    use silvermere_db::repo::SanctionKind;
+    use silvermere_engine::moderation::{Sanction, Sanctions};
+    let now = jiff::Timestamp::now();
+    let mut out = Sanctions::default();
+    for s in db.moderation().of(account).await? {
+        let held = Sanction {
+            until: s.until.map(|t| t.as_second()),
+            reason: s.reason.clone(),
+        };
+        match s.kind {
+            SanctionKind::Mute if s.active_at(now) => out.mute = Some(held),
+            SanctionKind::Jail => out.jail = Some(held),
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// The `SYS_*` INI keys and the developer gate the account holds, as the engine names
 /// them (T-055).
-fn sysop_keys(account: &Account) -> silvermere_engine::commands::sysop::Keys {
+pub fn sysop_keys(account: &Account) -> silvermere_engine::commands::sysop::Keys {
     use silvermere_engine::commands::sysop::Key;
     Perm::ALL
         .iter()
@@ -512,5 +683,179 @@ pub async fn pass_through(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use silvermere_auth::{AccountStore, NewAccount, RoleSet, Sex};
+    use silvermere_db::TestDb;
+    use silvermere_engine::{
+        Caps, ConnId, Engine, EngineInput, EngineOutput, SeededRng, SystemClock, World,
+        clear_player,
+    };
+    use silvermere_types::config::GameConfig;
+    use silvermere_types::enums::{MessageLevel, StatlineMode};
+    use silvermere_types::flags::{PlayerFlags, PlayerSettings};
+    use silvermere_types::ids::RoomKey;
+    use silvermere_types::records::{EvilRecord, PermanentRecord};
+
+    async fn an_account(db: &Db, name: &str) -> silvermere_auth::Account {
+        <Db as AccountStore>::insert(
+            db,
+            &NewAccount {
+                username: name.to_owned(),
+                password_hash: String::new(),
+                email: None,
+                sex: Sex::Male,
+                roles: RoleSet::empty(),
+            },
+            jiff::Timestamp::now(),
+        )
+        .await
+        .expect("account")
+    }
+
+    fn kept_profile(userid: &str) -> PermanentRecord {
+        PermanentRecord {
+            userid: userid.into(),
+            deathdate: 0,
+            palette: 0,
+            msglevel: MessageLevel::High,
+            settings: PlayerSettings::empty(),
+            pagemax: 0,
+            hairlen: 0,
+            haircol: 0,
+            eyecol: 0,
+            statline: StatlineMode::Full,
+            fasttalk: 0,
+            verbose: 0,
+            exp: 0,
+            firstname: "Kept".into(),
+            lastname: String::new(),
+            flags: PlayerFlags::empty(),
+            statfmt: String::new(),
+            gossmax: 0,
+            auctmax: 0,
+            daybyte: 0,
+            expbil: 0,
+            exprem: 2500,
+        }
+    }
+
+    fn kept_evil(userid: &str) -> EvilRecord {
+        EvilRecord {
+            userid: userid.into(),
+            evil: 21,
+        }
+    }
+
+    fn a_character(userid: &str, firstname: &str) -> silvermere_types::records::Character {
+        let mut c = clear_player();
+        c.userid = userid.into();
+        c.firstname = firstname.into();
+        c
+    }
+
+    // T-021: the gate reads the character, the kept profile and the evil points in the
+    // same login.
+    #[tokio::test]
+    async fn login_for_reads_the_kept_records() {
+        let t = TestDb::sqlite_temp().await.expect("test database");
+        let db = t.db().clone();
+        let account = an_account(&db, "aldric").await;
+        let id = account.id;
+        let profile = kept_profile("aldric");
+        let evil = kept_evil("aldric");
+        db.profiles().put(id, &profile).await.unwrap();
+        db.evil_points().put(id, &evil).await.unwrap();
+        db.characters()
+            .insert(id, &a_character("aldric", "Aldric"))
+            .await
+            .unwrap();
+
+        let login = login_for(&db, account, false).await.expect("login");
+        assert!(login.character.is_some());
+        assert_eq!(login.profile, Some(profile));
+        assert_eq!(login.evil_points, Some(evil));
+    }
+
+    // No character yet (a new account, or a dead character's successor): piecemeal creation
+    // still needs both kept records.
+    #[tokio::test]
+    async fn login_for_reads_the_kept_records_without_a_character() {
+        let t = TestDb::sqlite_temp().await.expect("test database");
+        let db = t.db().clone();
+        let account = an_account(&db, "aldric").await;
+        let id = account.id;
+        let profile = kept_profile("aldric");
+        let evil = kept_evil("aldric");
+        db.profiles().put(id, &profile).await.unwrap();
+        db.evil_points().put(id, &evil).await.unwrap();
+
+        let login = login_for(&db, account, false).await.expect("login");
+        assert!(login.character.is_none());
+        assert_eq!(login.profile, Some(profile));
+        assert_eq!(login.evil_points, Some(evil));
+    }
+
+    #[tokio::test]
+    async fn login_for_reads_no_records_when_none_are_kept() {
+        let t = TestDb::sqlite_temp().await.expect("test database");
+        let db = t.db().clone();
+        let account = an_account(&db, "aldric").await;
+
+        let login = login_for(&db, account, false).await.expect("login");
+        assert!(login.profile.is_none());
+        assert!(login.evil_points.is_none());
+    }
+
+    // The regression the change exists for: the snapshot leaves the maps empty, so only
+    // the login can fill them after a restart.
+    #[tokio::test]
+    async fn a_restart_keeps_the_records_for_the_next_login() {
+        let t = TestDb::sqlite_temp().await.expect("test database");
+        let db = t.db().clone();
+        let account = an_account(&db, "aldric").await;
+        let id = account.id;
+        let profile = kept_profile("aldric");
+        let evil = kept_evil("aldric");
+        db.profiles().put(id, &profile).await.unwrap();
+        db.evil_points().put(id, &evil).await.unwrap();
+
+        let mut snapshot = crate::bridge::load_snapshot(&db).await.expect("snapshot");
+        assert!(snapshot.profiles.is_empty());
+        assert!(snapshot.evil_points.is_empty());
+        let config = GameConfig::default();
+        for (_, room) in World::special_rooms(&config) {
+            snapshot
+                .rooms
+                .push(silvermere_engine::world::blank::clear_room(RoomKey::new(
+                    1, room,
+                )));
+        }
+        let world = World::load(config, 8, snapshot).expect("world");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut engine = Engine::new(world, SystemClock, SeededRng::new(1), tx);
+        engine.handle(EngineInput::Connected {
+            conn: ConnId(1),
+            caps: Caps::default(),
+        });
+        let session = rx
+            .try_iter()
+            .find_map(|o| match o {
+                EngineOutput::Opened { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("opened");
+
+        let login = login_for(&db, account, false).await.expect("login");
+        engine.handle(EngineInput::LoggedIn {
+            id: session,
+            login: Box::new(login),
+        });
+        assert_eq!(engine.world.profiles.get(&id), Some(&profile));
+        assert_eq!(engine.world.evil_points.get(&id), Some(&evil));
     }
 }

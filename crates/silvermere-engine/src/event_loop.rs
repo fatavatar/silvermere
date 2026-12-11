@@ -16,11 +16,14 @@ use silvermere_text::ansi::ANSI_CLRLINE;
 use silvermere_text::{Msg, cp437, finish};
 use silvermere_types::ids::SessionId;
 
+use crate::display::who::rebuild_user_list;
+use crate::monsters::active::write_back_evicted;
 use crate::output::{PromptText, render_items};
 use crate::player_session::Caps;
 use crate::scheduler::{self, Clock, Rng, TickReport};
 use crate::session;
 use crate::state::Outcome;
+use crate::state::newchar::form::unlock_keyboards;
 use crate::tell::{palette_of, prompt_bytes};
 use crate::world::{World, WorldSnapshot};
 
@@ -60,6 +63,45 @@ pub enum AdminRequest {
         account: silvermere_types::ids::AccountId,
         reply: Sender<session::AccountDeletion>,
     },
+    /// `silvermere sysop kick`: the player on `account` is told why, saved and
+    /// disconnected ([`crate::moderation::kick`]). The reply is his name, `None` when he
+    /// is not connected.
+    Kick {
+        account: silvermere_types::ids::AccountId,
+        reason: String,
+        reply: Sender<Option<String>>,
+    },
+    /// `silvermere sysop tell`: a line to the player on `account`
+    /// ([`crate::moderation::tell`]). The reply is his name, `None` when he is not connected.
+    Tell {
+        account: silvermere_types::ids::AccountId,
+        text: String,
+        reply: Sender<Option<String>>,
+    },
+    /// `silvermere sysop mute|jail` (`Some`) and `unmute|release` (`None`), stored by the
+    /// caller first ([`crate::moderation::set`]). The reply is the player's name, `None`
+    /// when he is not connected.
+    Sanction {
+        account: silvermere_types::ids::AccountId,
+        kind: crate::moderation::Kind,
+        sanction: Option<crate::moderation::Sanction>,
+        reply: Sender<Option<String>>,
+    },
+    /// `silvermere sysop realm close`: every player but the sysops is disconnected
+    /// ([`crate::moderation::close_realm`]); the reply is how many.
+    CloseRealm {
+        reason: String,
+        reply: Sender<usize>,
+    },
+    /// `silvermere sysop game`: one in-game `SYSOP ...` line run for the sysop `name`, who
+    /// holds `keys`, outside the game ([`crate::commands::sysop::run_from_console`]). The reply
+    /// is what the line shows the operator (CP437, ANSI).
+    SysopLine {
+        name: String,
+        keys: crate::commands::sysop::Keys,
+        line: String,
+        reply: Sender<Result<Vec<u8>, crate::commands::sysop::ConsoleRefusal>>,
+    },
 }
 
 /// One row of `/v1/who`: what `display_scan_of_users` shows for a player,
@@ -83,6 +125,17 @@ pub struct WhoEntry {
     pub gang: String,
     /// Seconds since the session's last input.
     pub idle_secs: u64,
+    /// The address the connection comes from.
+    pub ip: Option<std::net::IpAddr>,
+    /// The account's id.
+    pub account: Option<silvermere_types::ids::AccountId>,
+    /// The sysop's mute is in force.
+    pub muted: bool,
+    /// The sysop's jail is in force.
+    pub jailed: bool,
+    /// Where the character stands, and the room's name.
+    pub room: Option<silvermere_types::ids::RoomKey>,
+    pub room_name: String,
     /// The sysop made himself invisible (`INVISB`): the in-game list skips him, the sysop's
     /// own view does not.
     pub hidden: bool,
@@ -108,6 +161,15 @@ pub enum EngineInput {
         id: SessionId,
         columns: u16,
         rows: u16,
+    },
+    /// The client agreed to GMCP (`on`) or turned it off ([`crate::gmcp`]).
+    Gmcp { id: SessionId, on: bool },
+    /// A GMCP message from the client: `Package.Name`, then optional JSON.
+    GmcpMessage { id: SessionId, text: String },
+    /// The client accepted a requested character set (telnet CHARSET), or refused (`None`).
+    Charset {
+        id: SessionId,
+        accepted: Option<String>,
     },
     /// The connection is gone.
     Disconnect { id: SessionId },
@@ -158,6 +220,21 @@ impl fmt::Debug for EngineInput {
                 .field("columns", columns)
                 .field("rows", rows)
                 .finish(),
+            Self::Gmcp { id, on } => f
+                .debug_struct("Gmcp")
+                .field("id", id)
+                .field("on", on)
+                .finish(),
+            Self::GmcpMessage { id, text } => f
+                .debug_struct("GmcpMessage")
+                .field("id", id)
+                .field("text", text)
+                .finish(),
+            Self::Charset { id, accepted } => f
+                .debug_struct("Charset")
+                .field("id", id)
+                .field("accepted", accepted)
+                .finish(),
             Self::Disconnect { id } => f.debug_struct("Disconnect").field("id", id).finish(),
             Self::Tick => f.write_str("Tick"),
             Self::Admin(req) => f.debug_tuple("Admin").field(req).finish(),
@@ -181,6 +258,9 @@ impl EngineInput {
             Self::Line { .. } => "Line",
             Self::Key { .. } => "Key",
             Self::Naws { .. } => "Naws",
+            Self::Gmcp { .. } => "Gmcp",
+            Self::GmcpMessage { .. } => "GmcpMessage",
+            Self::Charset { .. } => "Charset",
             Self::Disconnect { .. } => "Disconnect",
             Self::Tick => "Tick",
             Self::Admin(_) => "Admin",
@@ -198,6 +278,9 @@ impl EngineInput {
             | Self::LoggedIn { id, .. }
             | Self::Key { id, .. }
             | Self::Naws { id, .. }
+            | Self::Gmcp { id, .. }
+            | Self::GmcpMessage { id, .. }
+            | Self::Charset { id, .. }
             | Self::Disconnect { id } => Some(*id),
             Self::Custom { session, .. } => *session,
             _ => None,
@@ -219,6 +302,26 @@ pub enum GameEvent {
     Rerolled { id: SessionId },
     /// The session's character trained to `level` (`train_level`, T-039).
     Level { id: SessionId, level: u16 },
+    /// The session's character entered the realm, from `ip`.
+    Login {
+        id: SessionId,
+        name: String,
+        ip: Option<std::net::IpAddr>,
+    },
+    /// The session's character left the realm: `how` is `exit` (QUIT or X), `hangup` (the
+    /// connection dropped) or `closed` (the server closed it: a kick, a ban, the realm
+    /// closing, the shutdown).
+    Logoff {
+        id: SessionId,
+        name: String,
+        how: &'static str,
+    },
+    /// The session's character died in `room`.
+    Death {
+        id: SessionId,
+        name: String,
+        room: silvermere_types::ids::RoomKey,
+    },
     /// A sysop action (the operator-visible ones of the sysop commands and the sysop
     /// menu, T-055): `kind` is `sysop.<keyword>`, `user` the operator's user-id.
     Sysop {
@@ -251,6 +354,9 @@ impl GameEvent {
             Self::Suicided { .. } => "suicided",
             Self::Rerolled { .. } => "rerolled",
             Self::Level { .. } => "level",
+            Self::Login { .. } => "login",
+            Self::Logoff { .. } => "logoff",
+            Self::Death { .. } => "death",
             Self::Audit { kind, .. } => kind,
             Self::Sysop { kind, .. } => kind,
         }
@@ -264,6 +370,9 @@ impl GameEvent {
             | Self::Suicided { id }
             | Self::Rerolled { id }
             | Self::Level { id, .. }
+            | Self::Login { id, .. }
+            | Self::Logoff { id, .. }
+            | Self::Death { id, .. }
             | Self::Sysop { id, .. } => Some(*id),
             Self::Audit { .. } => None,
         }
@@ -274,8 +383,8 @@ impl GameEvent {
 /// `bin`). T-023 and later cards add the variants they save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersistRequest {
-    /// Save a character record (`save_player`), keyed by account: `characters_per_account`
-    /// is 1. The worker upserts it.
+    /// Save a character record (`save_player`), keyed by account: an account has one
+    /// character. The worker upserts it.
     Character {
         account: silvermere_types::ids::AccountId,
         character: Box<silvermere_types::records::Character>,
@@ -289,6 +398,22 @@ pub enum PersistRequest {
         account: silvermere_types::ids::AccountId,
         record: Box<silvermere_types::records::PermanentRecord>,
     },
+    /// Save the account's MajorMUD Plus description.
+    Description {
+        account: silvermere_types::ids::AccountId,
+        record: Box<silvermere_types::records::Description>,
+    },
+    /// Delete the account's MajorMUD Plus description.
+    DeleteDescription {
+        account: silvermere_types::ids::AccountId,
+    },
+    /// Save a MajorMUD Plus character registry, keyed by first name.
+    Registry {
+        firstname: String,
+        record: Box<silvermere_types::records::Registry>,
+    },
+    /// Delete a MajorMUD Plus character registry, keyed by first name.
+    DeleteRegistry { firstname: String },
     /// Save the account's kept evil points (`save_evil_points`).
     EvilPoints {
         account: silvermere_types::ids::AccountId,
@@ -320,6 +445,13 @@ pub enum PersistRequest {
     DeleteProfile(silvermere_types::ids::AccountId),
     /// Delete the account's kept evil points (the sysop menu's C, T-055).
     DeleteEvilPoints(silvermere_types::ids::AccountId),
+    /// A sysop's jail ended: delete its `account_sanctions` row, unless the row now holds
+    /// another one (its `until`, Unix seconds, differs).
+    LiftSanction {
+        account: silvermere_types::ids::AccountId,
+        kind: &'static str,
+        until: Option<i64>,
+    },
     /// Save a gang record (marked modified, written back when its buffer is saved; inserted
     /// when new, as CREATE does). T-044.
     Gang(silvermere_types::records::Gang),
@@ -374,6 +506,18 @@ pub enum EngineOutput {
         id: SessionId,
         on: bool,
     },
+    /// A GMCP message for the session (`Package.Name json`); the transport drops it unless
+    /// the client agreed to GMCP ([`crate::gmcp`]).
+    Gmcp {
+        id: SessionId,
+        message: String,
+    },
+    /// Ask the client to read the session's text as `name` (`IBM437`, `UTF-8`) from now on
+    /// (telnet CHARSET, [`crate::charset`]); goes out ahead of the event's writes.
+    Charset {
+        id: SessionId,
+        name: String,
+    },
     /// The session's `Line` is being run now: its output follows. The transport holds back the
     /// line's CR echo until then, so a tick that runs before the line cannot land between
     /// the echo and the output (MBBSEmu ran the input routine in the pass that echoed the CR,
@@ -411,6 +555,46 @@ pub enum EngineOutput {
     /// file again; `bin` answers with `EngineInput::Custom` replacing `world.config`.
     ReloadConfig {
         id: SessionId,
+    },
+    /// MajorMUD Plus: read one account's description by its user-id, for the sysop's view,
+    /// delete and approve. The answer comes back as `EngineInput::Custom` running
+    /// `state::plus::sysop::on_description_lookup`, with `None` when there is no account or
+    /// description (or the read failed).
+    DescriptionLookup {
+        id: SessionId,
+        name: String,
+    },
+    /// MajorMUD Plus: read every unapproved description for the sysop's listing. The answer
+    /// comes back as `EngineInput::Custom` running
+    /// `state::plus::sysop::on_description_listing`.
+    DescriptionListing {
+        id: SessionId,
+    },
+    /// MajorMUD Plus: read the registry of a first name into the session cache, without
+    /// showing a card. Sent when a new character's name is validated, so a reroll or a
+    /// reused name starts from the row that name already has, and when an `E` needs the
+    /// row first. `seq` is the request number the answer must still match. The answer
+    /// comes back as `EngineInput::Custom` running `state::plus::registry::on_load`.
+    RegistryLoad {
+        id: SessionId,
+        name: String,
+        seq: u64,
+    },
+    /// MajorMUD Plus: look up a character by first name, with its registry if it has one.
+    /// The answer comes back as `EngineInput::Custom` running
+    /// `state::plus::registry::on_lookup`. `command` marks the in-realm `MUDREG` command,
+    /// which answers with the game prompt, not the registry lookup prompt.
+    RegistryLookup {
+        id: SessionId,
+        name: String,
+        command: bool,
+    },
+    /// MajorMUD Plus: the registry names from `from` on, for the search listing. The answer
+    /// comes back as `EngineInput::Custom` running
+    /// `state::plus::registry::on_listing`.
+    RegistryListing {
+        id: SessionId,
+        from: char,
     },
     /// The sysop menu's D and H and REPORT USERS walk every stored character (T-055):
     /// `bin` flushes the writes, reads them all and answers with `EngineInput::Custom`
@@ -594,11 +778,13 @@ impl<C: Clock, R: Rng> Engine<C, R> {
                     s.idle_since = now;
                 }
                 crate::state::login::logged_in(world, id, *login);
+                // the game text from here on may be UTF-8 (`compat.charset`)
+                let utf8 = world.sessions.get(&id).is_some_and(|s| s.caps.utf8);
+                crate::charset::sync(world, id, utf8);
             }
             EngineInput::Line { id, text } => {
                 if let Some(s) = world.sessions.get_mut(&id) {
                     s.idle_since = now;
-                    s.ust.lastinput.clone_from(&text);
                 }
                 let today = day_start(self.clock.wall().as_second());
                 let outcome = session::on_line(world, id, &text, today);
@@ -617,6 +803,11 @@ impl<C: Clock, R: Rng> Engine<C, R> {
                     s.caps.rows = rows;
                 }
             }
+            EngineInput::Gmcp { id, on } => crate::gmcp::on_enabled(world, id, on),
+            EngineInput::GmcpMessage { id, text } => crate::gmcp::on_message(world, id, &text),
+            EngineInput::Charset { id, accepted } => {
+                crate::charset::on_accepted(world, id, accepted)
+            }
             EngineInput::Disconnect { id } => {
                 session::on_disconnect(world, id);
                 world
@@ -627,6 +818,8 @@ impl<C: Clock, R: Rng> Engine<C, R> {
                 // Wall time on purpose: the tick duration metric measures the host, and
                 // nothing in the game reads it.
                 let started = Instant::now();
+                // the stat forms' backgrounds have gone out
+                unlock_keyboards(world, None);
                 let report = scheduler::on_fast_tick(world);
                 // the paged lists the per-poll routine advanced (T-027)
                 crate::state::listing::on_tick(world);
@@ -634,6 +827,8 @@ impl<C: Clock, R: Rng> Engine<C, R> {
                 crate::state::sysop_menu::on_tick(world);
                 // the store's acknowledgements waiting on logins in progress (T-088)
                 crate::player::settle_characters_written(world);
+                // the sysop's mutes and jails whose time is up
+                crate::moderation::on_tick(world);
                 metrics::histogram!(crate::metrics::TICK_SECONDS).record(started.elapsed());
                 self.last_tick = Some(report);
             }
@@ -645,6 +840,15 @@ impl<C: Clock, R: Rng> Engine<C, R> {
             EngineInput::Custom { run, .. } => run(world),
             EngineInput::Shutdown => {}
         }
+        // the empty lines an attack interrupt handed out, read as the next input
+        let today = self.world.today;
+        for (id, outcome) in session::read_injected(&mut self.world, today) {
+            self.finish_outcome(id, outcome);
+        }
+        // the monsters the cache pushed out are written back or read back
+        write_back_evicted(&mut self.world);
+        // the user list, when the players in the game changed
+        rebuild_user_list(&mut self.world);
     }
 
     fn finish_outcome(&mut self, id: SessionId, outcome: Outcome) {
@@ -673,6 +877,41 @@ impl<C: Clock, R: Rng> Engine<C, R> {
             AdminRequest::DeleteAccount { account, reply } => {
                 session::delete_account(world, account, reply);
             }
+            AdminRequest::Kick {
+                account,
+                reason,
+                reply,
+            } => {
+                let _ = reply.send(crate::moderation::kick(world, account, &reason));
+            }
+            AdminRequest::Tell {
+                account,
+                text,
+                reply,
+            } => {
+                let _ = reply.send(crate::moderation::tell(world, account, &text));
+            }
+            AdminRequest::Sanction {
+                account,
+                kind,
+                sanction,
+                reply,
+            } => {
+                let _ = reply.send(crate::moderation::set(world, account, kind, sanction));
+            }
+            AdminRequest::CloseRealm { reason, reply } => {
+                let _ = reply.send(crate::moderation::close_realm(world, &reason));
+            }
+            AdminRequest::SysopLine {
+                name,
+                keys,
+                line,
+                reply,
+            } => {
+                let _ = reply.send(crate::commands::sysop::run_from_console(
+                    world, &name, keys, &line, now,
+                ));
+            }
         }
     }
 
@@ -692,7 +931,9 @@ impl<C: Clock, R: Rng> Engine<C, R> {
             .partition(|o| {
                 matches!(
                     o,
-                    EngineOutput::SetEcho { .. } | EngineOutput::SetCharMode { .. }
+                    EngineOutput::SetEcho { .. }
+                        | EngineOutput::SetCharMode { .. }
+                        | EngineOutput::Charset { .. }
                 )
             });
         self.world.outbox = rest;
@@ -721,6 +962,17 @@ impl<C: Clock, R: Rng> Engine<C, R> {
             if reprompt {
                 bytes.extend_from_slice(&prompt_bytes(&self.world, id));
             }
+            // A GMCP client (Mudlet, TinTin++) applies no backspaces: it gets the direction names
+            // as a terminal shows them, without their anti-script letter (it has the exits as
+            // data anyway). MegaMud never agrees to GMCP and keeps them.
+            if self
+                .world
+                .sessions
+                .get(&id)
+                .is_some_and(|s| s.gmcp.is_some())
+            {
+                crate::gmcp::apply_backspaces(&mut bytes);
+            }
             // `SET UTF8 ON` (T-028): the CP437 bytes as UTF-8 text.
             if self.world.sessions.get(&id).is_some_and(|s| s.caps.utf8) {
                 bytes = silvermere_text::cp437::decode(&bytes).into_bytes();
@@ -728,6 +980,10 @@ impl<C: Clock, R: Rng> Engine<C, R> {
             if !bytes.is_empty() {
                 let _ = self.outputs.send(EngineOutput::Write { id, bytes });
             }
+        }
+        // GMCP character data that changed during the event, after the text that shows it.
+        for out in crate::gmcp::refresh(&mut self.world) {
+            let _ = self.outputs.send(out);
         }
         for out in std::mem::take(&mut self.world.outbox) {
             let _ = self.outputs.send(out);
@@ -787,6 +1043,20 @@ fn who_rows(world: &World, now: Instant) -> Vec<WhoEntry> {
                 idle_secs: now.saturating_duration_since(s.idle_since).as_secs(),
                 // No card sets `INVISB` yet (T-055 ports the sysop console).
                 hidden: false,
+                ip: s.peer,
+                account: s.account.as_ref().map(|a| a.id),
+                muted: s
+                    .sanctions
+                    .mute
+                    .as_ref()
+                    .is_some_and(|m| m.active_at(world.wall)),
+                jailed: crate::moderation::jailed(world, id),
+                room: s.room_key(),
+                room_name: s
+                    .room_key()
+                    .and_then(|k| world.room(k))
+                    .map(|r| r.name.clone())
+                    .unwrap_or_default(),
             })
         })
         .collect();

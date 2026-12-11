@@ -56,7 +56,6 @@ silvermere` for the service).
 |---|---|
 | `game.death_hp` | `-200` |
 | `game.inactive_secs` | `3600` (one hour idle, then the player is logged off) |
-| `game.characters_per_account` | `1` |
 | `game.open_signup` | `true` (anyone can create an account with `NEW`) |
 
 ## Example
@@ -65,7 +64,7 @@ silvermere` for the service).
 # silvermere.toml: only the keys you change.
 [server]
 telnet_bind = "0.0.0.0:2323"
-admin_bind  = "127.0.0.1:8080"    # keep on loopback; a non-loopback bind needs a token
+admin_bind  = "127.0.0.1:8080"    # keep on loopback; elsewhere needs admin.allow_remote and a token
 rlogin_bind = "127.0.0.1:2327"    # a BBS door on this computer: no second login
 
 [database]
@@ -78,7 +77,6 @@ charset  = "cp437"
 [game]
 death_hp = -200
 inactive_secs = 3600
-characters_per_account = 1
 open_signup = true
 addons = ["all"]
 
@@ -105,15 +103,18 @@ options that were dropped are in [config-defaults.md](config-defaults.md).
 | Key | Environment variable | Default | Meaning | Original name |
 |---|---|---|---|---|
 | `server.telnet_bind` | `SILVERMERE_SERVER__TELNET_BIND` | `"0.0.0.0:2323"` | Telnet listen address, host:port. | — |
-| `server.admin_bind` | `SILVERMERE_SERVER__ADMIN_BIND` | `"127.0.0.1:8080"` | Admin API listen address. Keep it on loopback unless you set a token. | — |
+| `server.admin_bind` | `SILVERMERE_SERVER__ADMIN_BIND` | `"127.0.0.1:8080"` | Admin API listen address. Keep it on loopback: any other address needs `admin.allow_remote = true` and a token. See [admin-api.md](admin-api.md#remote). | — |
 | `server.max_sessions` | `SILVERMERE_SERVER__MAX_SESSIONS` | `256` | Most simultaneous connections, 1..=100000. | — |
 | `server.rlogin_bind` | `SILVERMERE_SERVER__RLOGIN_BIND` | `""` | rlogin door login listen address, host:port; empty is off. A BBS that sends its callers here logs them in without a second login. See [auth.md](auth.md#rlogin-a-bbs-door). | — |
 | `server.rlogin_trusted` | `SILVERMERE_SERVER__RLOGIN_TRUSTED` | `[]` | The IP addresses allowed to use `server.rlogin_bind`; empty is loopback only (a BBS on the same computer). Anyone else is closed unanswered. | — |
+| `server.web_bind` | `SILVERMERE_SERVER__WEB_BIND` | `"127.0.0.1:8088"` | Web pages listen address, host:port: the documentation, the FAQ and the settings editor a sysop signs in to; empty is off. Plain HTTP, so keep it on loopback or behind a TLS proxy. See [web.md](web.md). | — |
+| `server.web_hosts` | `SILVERMERE_SERVER__WEB_HOSTS` | `[]` | More host names the web pages answer to (a reverse proxy's public name, the computer's name on a private network), besides `localhost`, `127.0.0.1`, `::1` and the `server.web_bind` address. Any other `Host` is refused, so a web page elsewhere cannot reach the pages through a name it controls. See [web.md](web.md#reaching-it-from-another-computer). | — |
 
 ### [admin]
 
 | Key | Environment variable | Default | Meaning | Original name |
 |---|---|---|---|---|
+| `admin.allow_remote` | `SILVERMERE_ADMIN__ALLOW_REMOTE` | `false` | Let the admin API listen on an address other computers reach (`server.admin_bind` not loopback). Off, such a bind refuses to start, token or not; on, it still needs a token, and every start logs a warning. The API is plain HTTP: keep it behind an SSH tunnel, a private network or a TLS proxy. The Docker image sets it, and compose publishes the port on the host's loopback only. See [admin-api.md](admin-api.md#remote). | — |
 | `admin.tokens` | `SILVERMERE_ADMIN_TOKENS` | `[]` | Admin API bearer tokens: `[[admin.tokens]]` with `name`, `sha256` (what `silvermere admin token new` prints) or a plain `token`, and `scopes` (`read`, `write`, `admin`; `broadcast` and `sysop` are accepted aliases). The older `SILVERMERE_ADMIN_TOKEN` also works. See [admin-api.md](admin-api.md). `--print-config` shows tokens as `<redacted>`. | — |
 
 ### [database]
@@ -127,6 +128,10 @@ options that were dropped are in [config-defaults.md](config-defaults.md).
 | Key | Environment variable | Default | Meaning | Original name |
 |---|---|---|---|---|
 | `net.login_timeout_secs` | `SILVERMERE_NET__LOGIN_TIMEOUT_SECS` | `300` | Seconds a connection may sit in the login dialogue without typing before it is closed. 0 = off. | — |
+| `net.keepalive_secs` | `SILVERMERE_NET__KEEPALIVE_SECS` | `60` | Seconds a connection may go with no traffic before TCP keepalive probes check that the other end is still there; one that does not answer is dropped about a minute later, so a player whose connection died can log in again. A live client answers the probes by itself: an idle player is not disconnected. 0 = off, else 10..=7200. See [net.md](net.md#dead-connections). | — |
+| `net.login_takeover` | `SILVERMERE_NET__LOGIN_TAKEOVER` | `true` | When an account that is already logged on logs in again with the right password, ask `Disconnect the other connection? (Y/N)` instead of refusing. See [auth.md](auth.md#the-dialogue). | — |
+| `net.gmcp` | `SILVERMERE_NET__GMCP` | `true` | Offer GMCP (telnet option 201) to telnet clients: `Room.Info` for Mudlet's mapper, `Char.Vitals` and `Char.Status` for its gauges. A client that does not know GMCP declines the offer. rlogin connections never get it. See [net.md](net.md#gmcp). | — |
+| `net.charset_negotiation` | `SILVERMERE_NET__CHARSET_NEGOTIATION` | `true` | Tell telnet clients which character set the text is in (telnet CHARSET, RFC 2066): CP437, or UTF-8 in the game after `set utf8 on` or with `compat.charset = "utf8"`. Mudlet switches its encoding by itself. A client that refuses it (plain telnet, MegaMud) gets the same bytes as before; one that ignores the offer sees its first screen half a second later. See [net.md](net.md#charset). | — |
 
 ### [compat]
 
@@ -139,7 +144,7 @@ options that were dropped are in [config-defaults.md](config-defaults.md).
 
 ### [game]
 
-Defaults are the values the original distribution shipped. `inactive_secs = 3600` replaces the shipped 900. `characters_per_account` and `open_signup` are new options. Every ranged key is rejected, not clamped, when out of range. See [config-defaults.md](config-defaults.md) for ranges, sources and the options that were dropped.
+Defaults are the values the original distribution shipped. `inactive_secs = 3600` replaces the shipped 900. `open_signup` is a new option. Every ranged key is rejected, not clamped, when out of range. See [config-defaults.md](config-defaults.md) for ranges, sources and the options that were dropped.
 
 | Key | Environment variable | Default | Meaning | Original name |
 |---|---|---|---|---|
@@ -147,9 +152,8 @@ Defaults are the values the original distribution shipped. `inactive_secs = 3600
 | `game.death_hp` | `SILVERMERE_GAME__DEATH_HP` | `-200` | Hit points at which a player dies. -20000..=0. | `DEATHHP` |
 | `game.rng_seed` | `SILVERMERE_GAME__RNG_SEED` | `absent` | Seed for the game RNG (`serve --seed N`). Absent means seeded from the OS. | — |
 | `game.blank_lastname_allowed` | `SILVERMERE_GAME__BLANK_LASTNAME_ALLOWED` | `false` | Allow characters with no last name. | `BLANK_LASTNAME_ALLOWED` |
-| `game.characters_per_account` | `SILVERMERE_GAME__CHARACTERS_PER_ACCOUNT` | `1` | Characters per account (1). 1..=255. | — |
 | `game.open_signup` | `SILVERMERE_GAME__OPEN_SIGNUP` | `true` | Anyone may create an account with NEW (true). | — |
-| `game.addons` | `SILVERMERE_GAME__ADDONS` | `["all"]` | Add-on packs to load; `["all"]`. | — |
+| `game.addons` | `SILVERMERE_GAME__ADDONS` | `["all"]` | Add-on packs to load; `["all"]`, or `["plus"]` for MajorMUD Plus alone. | — |
 | `game.sec_create` | `SILVERMERE_GAME__SEC_CREATE` | `5` | Seconds between monster creation. | `SECCREATE` |
 | `game.sec_oth` | `SILVERMERE_GAME__SEC_OTH` | `160` | Seconds between player saves. 1..=20000. | `SECOTH` |
 | `game.sec_slow` | `SILVERMERE_GAME__SEC_SLOW` | `30` | Seconds in the slow cycle. | `SECSLOW` |
@@ -206,6 +210,30 @@ Defaults are the values the original distribution shipped. `inactive_secs = 3600
 | `game.cleanup.at` | `SILVERMERE_GAME__CLEANUP__AT` | `"03:00"` | Local time (`"HH:MM"`, 24-hour) of the daily cleanup (`mcurou`: gang-house tax, floors swept, evil forgiven, empty gangs deleted). It runs with the players connected; nobody is logged off. | — |
 | `game.cleanup.tz` | `SILVERMERE_GAME__CLEANUP__TZ` | `"America/Detroit"` | IANA time zone `game.cleanup.at` is read in (silvermere addition; an unknown name is a config error). | — |
 | `game.buffers.monsbuf` | `SILVERMERE_GAME__BUFFERS__MONSBUF` | `300` | The active-monster cache holds `monsbuf + 1` slots; the background passes walk it, so it decides which monsters move, regenerate and refill their energy. 10..=32767. The original shrank it to fit its memory (to 20 under MBBSEmu); the differential sets that value. | `MONSBUF` |
+| `game.buffers.roombuf` | `SILVERMERE_GAME__BUFFERS__ROOMBUF` | `4096` | The room cache holds `roombuf + 1` slots, one per room of the stock world. Only whether the start-up's walk over every room leaves a slot empty is modelled: a look-up of room 0 of map 0 then finds one. 10..=32767. | `ROOMBUF` |
+
+### [game.plus]
+
+The MajorMUD Plus add-on's settings. They are read once at startup, like the add-on's own
+option records, so a change needs a restart; `SYSOP RELOAD` leaves them as they were.
+Enablement is `game.addons` containing `"all"` or
+`"plus"`; there is no separate enable key. These are the shipped option records with one
+product exception: the original's `BUYLIFE` is a credit price, and silvermere does not model
+credits, so the life purchase is off by default. A zero copper price makes descriptions
+free, not disabled.
+
+| Key | Environment variable | Default | Meaning | Original name |
+|---|---|---|---|---|
+| `game.plus.desclen` | `SILVERMERE_GAME__PLUS__DESCLEN` | `6` | Lines allowed in a character description. 1..=10. | `DESCLEN` |
+| `game.plus.need_approval` | `SILVERMERE_GAME__PLUS__NEED_APPROVAL` | `true` | A new or changed description waits for a sysop's approval. | `NEEDAPPR` |
+| `game.plus.desc_copper` | `SILVERMERE_GAME__PLUS__DESC_COPPER` | `0` | Copper charged to save a description; 0 makes edits free. 0..=1_000_000. | `DESCCOPP` |
+| `game.plus.buy_life` | `SILVERMERE_GAME__PLUS__BUY_LIFE` | `false` | Offer the extra-life purchase. The original's `BUYLIFE` is a credit price, not a switch; silvermere has no credits, so this key is its on/off and the default is off. | `BUYLIFE` |
+| `game.plus.life_copper` | `SILVERMERE_GAME__PLUS__LIFE_COPPER` | `10000` | Copper charged for an extra life; 0 makes lives free. 0..=99_999_999. | `COPPLIFE` |
+| `game.plus.min_year` | `SILVERMERE_GAME__PLUS__MIN_YEAR` | `1000` | Minutes played per year of the registry's default age. 1..=32_767. | `MINYEAR` |
+| `game.plus.start_age` | `SILVERMERE_GAME__PLUS__START_AGE` | `17` | Age a new registry starts at when its age is left at 0. 0..=500. | `STARTAGE` |
+| `game.plus.registry_colour` | `SILVERMERE_GAME__PLUS__REGISTRY_COLOUR` | `"\u001b[0;36;40m"` | ANSI colour of the custom registry values. | `REGCOLR` |
+| `game.plus.registry_labels` | `SILVERMERE_GAME__PLUS__REGISTRY_LABELS` | `["\u001b[0m  \u001b[32mBirthplace: ", "\u001b[0m  \u001b[32mAssociates: ", "\u001b[0m     \u001b[32mEnemies: ", "\u001b[0m \u001b[32mFav Hangout: ", "\u001b[0;32m  Fav Weapon: ", "\u001b[0m    \u001b[32mDemeanor: ", "\u001b[0m    \u001b[32mDislikes: ", "\u001b[0m    \u001b[32mComments: ", "\u001b[0m            \u001b[32m: ", "\u001b[0m  \u001b[32mLast Words: "]` | The ten registry labels, printed exactly as written (leading spaces, ANSI and trailing colon included). | `REGDISP0-9` |
+| `game.plus.registry_prompts` | `SILVERMERE_GAME__PLUS__REGISTRY_PROMPTS` | `["\u001b[0m\n\u001b[32mYour character's birthplace: ", "\u001b[0m\n\u001b[32mAssociates or friends in the Realm: ", "\u001b[0m\n     \u001b[32mEnemies: ", "\u001b[0m\n\u001b[32mFavorite Hangout: ", "\u001b[0m\n\u001b[32mYour weapon of choice: ", "\u001b[0m\n\u001b[32mYour demeanor or behaviour: ", "\u001b[0m\n\u001b[32mDislikes: ", "\u001b[0m\n\u001b[32mComments line one: ", "\u001b[0m\n\u001b[32mComments line two: ", "\u001b[0m\n\u001b[32mClosing Statement: "]` | The ten registry prompts, printed exactly as written. | `REGPMPT0-9` |
 
 ### [logging]
 
@@ -255,5 +283,9 @@ The realm's public web site ([site.md](site.md)).
 | `COINSWP`, `GCOINSW` | Defined in the original but never read. No key. |
 | `SYS_RESET_ROOMS`, `SYS_DISABLE_GANGS` and the other `SYS_*_KEY` options | Became account roles instead of game settings. |
 | `SECBUFF`, `DELUSER`, `ACTIVATE`, `DEMOLVL` | Removed. See [differences.md](differences.md). |
+
+An account has one character; there is no setting for it. `game.characters_per_account` was
+removed after 1.0.7 because nothing read it. A `silvermere.toml` that still has it starts as
+before: the key is ignored.
 
 The full list, with ranges and the reason for each, is [config-defaults.md](config-defaults.md).

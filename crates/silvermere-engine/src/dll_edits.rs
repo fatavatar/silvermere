@@ -7,16 +7,12 @@
 //! (`0x019F3`, `0x5F879`) have no counterpart in the unbounded quick reference; the add-on
 //! cracks and the map check (`0x18290`, `0x4E9B4`, `0x4E9BA`, `0x16460`) have no activation to
 //! pass; 256 users (`0x4E789`, `0x4E79C`) is `server.max_sessions`; and `0x5AEBD`, `0x5AED5`
-//! bound the original's wall-clock carry loops, where restocks here count ticks.
+//! bound the original's wall-clock carry loops, where restocks here count ticks. The restock
+//! limits the set raised (`0x2F57E` 200 shops initiated, `0x5AE3D` 1000 queue entries a pass,
+//! `0x5B01D` 2000 entries the display looks at) are gone for every world since upstream 1.2.0
+//! (issue #80): every shop restocks and the whole queue is walked, with or without this switch.
 
 use crate::world::World;
-
-/// `0x2F57E`: the shops initiated at start-up, 200 raised to 32767.
-const NRESTOCK_EDITED: i32 = 32767;
-/// `0x5AE3D`: the queue entries one restock looks at, 1000 raised to 655340.
-const MAXRESTOCK_EDITED: usize = 655_340;
-/// `0x5B01D`: the queue entries the restocking display looks at, 2000 raised to 32767.
-const MAXDISPLAY_EDITED: usize = 32767;
 
 fn on(world: &World) -> bool {
     world.config.published_dll_edits
@@ -31,33 +27,6 @@ pub fn keeps_level_gated_abilities(world: &World) -> bool {
 /// `0x15794`: See Hidden stays on any race, not only race 13.
 pub fn keeps_see_hidden(world: &World) -> bool {
     on(world)
-}
-
-/// The shops initiated at start-up, `0..` this.
-pub fn nrestock(world: &World) -> i32 {
-    if on(world) {
-        NRESTOCK_EDITED
-    } else {
-        crate::shops::NRESTOCK
-    }
-}
-
-/// The queue entries one restock looks at.
-pub fn maxrestock(world: &World) -> usize {
-    if on(world) {
-        MAXRESTOCK_EDITED
-    } else {
-        crate::shops::MAXRESTOCK
-    }
-}
-
-/// The queue entries the sysop's restocking display looks at.
-pub fn maxdisplay(world: &World) -> usize {
-    if on(world) {
-        MAXDISPLAY_EDITED
-    } else {
-        crate::display::sysop::MAXDISPLAY
-    }
 }
 
 /// `0x392D8`: a two-handed weapon reads `(Weapon Hand)` too, which is what MegaMud parses.

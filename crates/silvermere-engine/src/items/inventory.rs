@@ -21,6 +21,7 @@ use super::equip;
 use super::limited::{self, Holder};
 use crate::commands::{eq_ignore_case, starts_with_ignore_case};
 use crate::cycles::medium::printf_s;
+use crate::movement::ItemHooks;
 use crate::tell::{Noise, TellBlind, tell_room, tell_user};
 use crate::world::World;
 
@@ -93,11 +94,17 @@ impl Found {
         self.count > 1
     }
 
-    /// The slot as an `i8`, -1 for none: what the callers compare with
-    /// `player.readied` (a key found on the key ring leaves -1, which equals an unlit
-    /// `readied`).
+    /// The slot as an `i8`, -1 for none: what LIGHT stores in `player.readied`.
     pub fn slot_code(&self) -> i8 {
         self.slot.map_or(-1, |s| s as i8)
+    }
+
+    /// Is the slot found the readied one? (sic) the game keeps the slot in an unsigned
+    /// char, so a key found on the key ring (no slot, 255) is never the readied light,
+    /// not even when nothing is readied (-1).
+    pub fn is_readied(&self, readied: i8) -> bool {
+        self.slot
+            .is_some_and(|s| i16::from(s as u8) == i16::from(readied))
     }
 }
 
@@ -277,8 +284,12 @@ fn passes_filter(plr: &Character, itm: &Item, slot: usize, flags: Search) -> boo
     }
 }
 
-/// The ambiguity list sent to the player.
+/// The ambiguity list sent to the player. The heading comes with the first name, so
+/// matches that list no name (hidden items) send nothing.
 pub fn show_options(world: &mut World, id: SessionId, options: &[String]) {
+    if options.is_empty() {
+        return;
+    }
     tell_user(world, id, Msg::Ambiguous);
     for name in options {
         tell_user(world, id, Msg::AmbiguousItem { name: name.clone() });
@@ -346,6 +357,54 @@ pub fn update_encumbrance(world: &mut World, id: SessionId) -> i16 {
     pct
 }
 
+/// Counts the carried weight again from the inventory and the keys and repairs their use
+/// counts (`update_weight_carried`), then stores the encumbrance. A slot whose item is gone
+/// is emptied. The weight is summed unsigned 16-bit, as the game does.
+pub fn update_weight_carried(world: &World, plr: &mut Character) {
+    // the first of these that applies: no valid count on an item with charges (full), a
+    // count on one without (none), more than a new copy (cut back), run down on an item
+    // not kept (one use)
+    fn repair(uses: &mut i16, itm: &Item) {
+        const NO_CHARGES: i16 = -1;
+        if itm.charges != NO_CHARGES && *uses < 0 {
+            *uses = itm.charges;
+        } else if itm.charges == NO_CHARGES && *uses != NO_CHARGES {
+            *uses = NO_CHARGES;
+        } else if *uses > itm.charges {
+            *uses = itm.charges;
+        } else if itm.charges != NO_CHARGES && *uses == 0 && itm.retain == 0 {
+            *uses = 1;
+        }
+    }
+    let mut wgt: u16 = 0;
+    for (slots, uses, empty) in [
+        (&mut plr.items, &mut plr.itemuses, -1),
+        (&mut plr.keys, &mut plr.keyuses, -2),
+    ] {
+        for (i, n) in slots.iter_mut().enumerate() {
+            if n.0 == 0 {
+                continue;
+            }
+            match world.items.get(n) {
+                Some(itm) => {
+                    wgt = wgt.wrapping_add(itm.weight as u16);
+                    if let Some(u) = uses.get_mut(i) {
+                        repair(u, itm);
+                    }
+                }
+                None => {
+                    *n = ItemNo(0);
+                    if let Some(u) = uses.get_mut(i) {
+                        *u = empty;
+                    }
+                }
+            }
+        }
+    }
+    plr.wgt = wgt;
+    plr.encumpct = encumbrance_pct(plr.wgt, plr.coins, max_weight(world, plr));
+}
+
 /// The load the inventory shows: carried weight plus coin weight (cut to 16 bits on DOS).
 pub fn load(world: &World, plr: &Character) -> i64 {
     let coins = if crate::worldgroup::on(world) {
@@ -363,6 +422,18 @@ pub fn load(world: &World, plr: &Character) -> i64 {
 /// much!`), else the copy is released again. The refusal goes to `id`'s output. `true` when
 /// stored.
 pub fn add_item_to_inventory(world: &mut World, id: SessionId, item: ItemNo, charges: i16) -> bool {
+    add_item_to_inventory_telling(world, id, item, charges, id)
+}
+
+/// [`add_item_to_inventory`] with the refusal sent to `tell`: whoever the command tells
+/// next gets it.
+pub fn add_item_to_inventory_telling(
+    world: &mut World,
+    id: SessionId,
+    item: ItemNo,
+    charges: i16,
+    tell: SessionId,
+) -> bool {
     let Some(itm) = world.items.get(&item).cloned() else {
         return false;
     };
@@ -376,19 +447,20 @@ pub fn add_item_to_inventory(world: &mut World, id: SessionId, item: ItemNo, cha
     };
     // A limited item must still have a copy free
     if !limited::acquire(world, item, Holder::User(&userid)) {
-        tell_user(world, id, Msg::LimitedRefused);
+        tell_user(world, tell, Msg::LimitedRefused);
         return false;
     }
     // The item, what he carries and his coins against what he can carry
     let too_heavy = {
         let plr = world.sessions.get(&id).and_then(|s| s.player());
         plr.is_some_and(|plr| {
-            i32::from(itm.weight) + i32::from(plr.wgt) + coin_weight(plr.coins)
+            // the item and the load summed unsigned 16-bit, as the game does
+            i32::from((itm.weight as u16).wrapping_add(plr.wgt)) + coin_weight(plr.coins)
                 > max_weight(world, plr)
         })
     };
     if too_heavy {
-        tell_user(world, id, Msg::CarryTooMuch);
+        tell_user(world, tell, Msg::CarryTooMuch);
         limited::release(world, item, Holder::User(&userid));
         return false;
     }
@@ -435,7 +507,7 @@ pub fn add_item_to_inventory(world: &mut World, id: SessionId, item: ItemNo, cha
     if !found {
         // No free slot: give the copy back and say why
         limited::release(world, item, Holder::User(&userid));
-        tell_user(world, id, Msg::CarryTooMuch);
+        tell_user(world, tell, Msg::CarryTooMuch);
     }
     found
 }
@@ -509,6 +581,23 @@ pub fn remove_item_from_record(
     Some(charges)
 }
 
+/// The item hooks: the exits that need an item take a use off it here.
+pub struct ItemCharges;
+
+impl ItemHooks for ItemCharges {
+    fn deduct_item_charge(&self, world: &mut World, id: SessionId, slot: usize) {
+        let Some(plr) = world.session(id).and_then(|s| s.player()) else {
+            return;
+        };
+        let (Some(&item), Some(&uses)) = (plr.items.get(slot), plr.itemuses.get(slot)) else {
+            return;
+        };
+        if world.items.contains_key(&item) {
+            deduct_item_charge(world, id, item, uses);
+        }
+    }
+}
+
 /// What [`deduct_item_charge`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charge {
@@ -553,10 +642,10 @@ pub fn deduct_item_charge(world: &mut World, id: SessionId, item: ItemNo, charge
                     unequip += 1;
                     plr.weapon = ItemNo(0);
                 }
-                for j in 0..NWORN {
-                    if plr.worn[j] == item {
+                for worn in plr.worn.iter_mut().take(NWORN) {
+                    if *worn == item {
                         unequip += 1;
-                        plr.worn[j] = ItemNo(0);
+                        *worn = ItemNo(0);
                     }
                 }
                 if plr.readied == i as i8 {
@@ -574,10 +663,10 @@ pub fn deduct_item_charge(world: &mut World, id: SessionId, item: ItemNo, charge
             if gone {
                 plr.wgt = plr.wgt.wrapping_sub(itm.weight as u16);
                 plr.keys[i] = ItemNo(0);
-                for j in 0..NWORN {
-                    if plr.worn[j] == item {
+                for worn in plr.worn.iter_mut().take(NWORN) {
+                    if *worn == item {
                         unequip += 1;
-                        plr.worn[j] = ItemNo(0);
+                        *worn = ItemNo(0);
                     }
                 }
             }

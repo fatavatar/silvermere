@@ -10,7 +10,7 @@ use silvermere_types::ids::{ItemNo, RoomId, SessionId};
 use silvermere_types::records::{Character, RoomItem};
 
 use crate::state::{Outcome, in_realm};
-use crate::tell::{Noise, TellBlind, tell_game, tell_room};
+use crate::tell::{Noise, PromptState, TellBlind, tell_game, tell_room};
 use crate::world::{RoomState, World};
 
 /// The delay `cmd_quit` adds: the fast cycles of meditation before the exit.
@@ -118,8 +118,10 @@ pub fn stop_users_exit(world: &mut World, id: SessionId) {
     }
     plr.status.remove(PlayerStatus::EXITING);
     plr.delay = 0;
+    // one message with its prompt, as an attack interrupt's clear keeps it
     s.output.push(Msg::ExitInterrupted);
-    s.push_prompt();
+    let state = PromptState::capture(s);
+    s.output.push_joined_prompt(state);
 }
 
 /// The exit part of `fast_update_character`, once per fast cycle: while `EXITING`, the
@@ -188,6 +190,7 @@ pub fn finish_exit(world: &mut World, id: SessionId) {
     s.output.push_raw(wccmmud("usrexit"));
     s.output.push(Msg::MudMenuPromptCr);
     save_player(world, id);
+    logoff_event(world, id, who.clone(), "exit");
     // The BBS invisible flag is not carried.
     tell_game(
         world,
@@ -197,6 +200,13 @@ pub fn finish_exit(world: &mut World, id: SessionId) {
         None,
         &Msg::PlayerLeftRealm { who },
     );
+}
+
+/// The `logoff` event of a character leaving the realm.
+pub(crate) fn logoff_event(world: &mut World, id: SessionId, name: String, how: &'static str) {
+    world.outbox.push(crate::event_loop::EngineOutput::Event(
+        crate::event_loop::GameEvent::Logoff { id, name, how },
+    ));
 }
 
 /// `X` at the main menu: out of the module. `cleanup_when_user_leaves` and `clear_player`
@@ -238,6 +248,8 @@ pub fn hangup(world: &mut World, id: SessionId) {
         save_player(world, id);
         return;
     };
+    let name = super::enter::name_for_event(world, id);
+    logoff_event(world, id, name, "hangup");
     let situation = HangupSituation {
         in_autocombat: crate::combat::autocombat::is_inside_autocombat(world, id),
         being_attacked: crate::combat::autocombat::is_being_attacked(world, id),
@@ -308,7 +320,7 @@ fn disconnect_notice(world: &World, who: String) -> Msg {
 /// record exists, Loyal or not (sic). An item's 20 abilities are read.
 fn drop_items(
     plr: &mut Character,
-    items: &std::collections::HashMap<ItemNo, silvermere_types::records::Item>,
+    items: &std::collections::BTreeMap<ItemNo, silvermere_types::records::Item>,
     mut room: Option<&mut RoomState>,
     max: u32,
 ) {

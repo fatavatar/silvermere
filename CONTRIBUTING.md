@@ -24,9 +24,11 @@ Dependencies point strictly downward:
 
 ```
 types <- rules <- text <- engine <- {db, auth, net, api} <- bin
+web <- bin
 import -> {types, db}
 mme -> {types}
 site -> {types, rules, text}
+fsd <- engine
 ```
 
 - `silvermere-engine` never depends on `-net` or `-db`: it consumes input events and emits
@@ -35,6 +37,10 @@ site -> {types, rules, text}
   one that knows Access (Jet) files.
 - `silvermere-mme` and `silvermere-site` read no database: `bin` gathers what they need and
   writes what they make.
+- `silvermere-web` depends on no other silvermere crate: the binary hands it the settings file
+  and the sign-in check through its traits.
+- `silvermere-fsd` (the full-screen form library) depends on no other silvermere crate; only
+  the engine uses it.
 - `silvermere-testkit` is a dev-dependency only.
 - Every crate's `Cargo.toml` already lists the lower crates it may use. Adding an upward or
   sideways dependency fails review by diff; if a card seems to need one, the design is
@@ -75,3 +81,8 @@ copy it, replace `NAME`, add it to the workspace members and to
 - Comments say why, not what. Describe behaviour, never the original's internals: no source
   file names or line numbers, no names of its functions or variables, no quoted code.
   `tools/release/wording-guard.pl` (run by CI) fails on them.
+
+## Releases
+
+A release is a version-bump pull request; merging it tags and publishes the release. See
+[RELEASING.md](RELEASING.md).

@@ -178,7 +178,9 @@ fn translate(id: silvermere_engine::SessionId, ev: GateEvent) -> Option<EngineIn
         GateEvent::LoggedIn(login) => return Some(EngineInput::LoggedIn { id, login }),
     };
     Some(match ev {
-        SessionEvent::Connected(_) | SessionEvent::Rlogin(_) => return None,
+        SessionEvent::Connected(_) | SessionEvent::Rlogin(_) | SessionEvent::Peer(_) => {
+            return None;
+        }
         SessionEvent::Line(bytes) => EngineInput::Line {
             id,
             text: cp437::decode(&bytes),
@@ -187,6 +189,16 @@ fn translate(id: silvermere_engine::SessionId, ev: GateEvent) -> Option<EngineIn
         SessionEvent::LineTooLong => return None,
         SessionEvent::Key(byte) => EngineInput::Key { id, byte },
         SessionEvent::Naws(columns, rows) => EngineInput::Naws { id, columns, rows },
+        SessionEvent::Gmcp(on) => EngineInput::Gmcp { id, on },
+        // GMCP is UTF-8 (not CP437)
+        SessionEvent::GmcpMessage(bytes) => EngineInput::GmcpMessage {
+            id,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        },
+        SessionEvent::Charset(accepted) => EngineInput::Charset {
+            id,
+            accepted: accepted.map(|n| String::from_utf8_lossy(&n).into_owned()),
+        },
         SessionEvent::Disconnect(_) => EngineInput::Disconnect { id },
     })
 }
@@ -199,6 +211,8 @@ pub struct Sinks {
     pub store: tmpsc::UnboundedSender<crate::store::Job>,
     /// Reads the game options again for SYSOP RELOAD (T-055); `None` in tests.
     pub reload: Option<ConfigReloader>,
+    /// Which connection each session is on, for the sysop watching a player.
+    pub links: Option<std::sync::Arc<crate::spectate::Links>>,
 }
 
 /// Reads the configuration file again and gives its `[game]` options (T-055).
@@ -220,6 +234,7 @@ impl Sinks {
             events: tmpsc::unbounded_channel().0,
             store: tmpsc::unbounded_channel().0,
             reload: None,
+            links: None,
         }
     }
 }
@@ -243,6 +258,7 @@ pub async fn forward_outputs(
         events,
         store,
         reload,
+        links,
     } = sinks;
     // The engine's std channel is read on a blocking thread and relayed here.
     let (relay_tx, mut relay) = tmpsc::unbounded_channel();
@@ -278,6 +294,9 @@ pub async fn forward_outputs(
                 match out {
                     EngineOutput::Opened { conn, id } => {
                         by_id.insert(id, conn);
+                        if let (Some(links), Some(tx)) = (&links, by_conn.get(&conn)) {
+                            links.link(id, silvermere_net::SessionId(conn.0 as u32), tx.clone());
+                        }
                         let _ = opened.send((conn, Some(id)));
                     }
                     EngineOutput::Refused { conn } => {
@@ -302,10 +321,15 @@ pub async fn forward_outputs(
                         send(&by_conn, &by_id, id, SessionCommand::SetEcho(mode));
                     }
                     EngineOutput::SetCharMode { id, on } => send(&by_conn, &by_id, id, SessionCommand::SetCharMode(on)),
+                    EngineOutput::Gmcp { id, message } => send(&by_conn, &by_id, id, SessionCommand::Gmcp(message.into_bytes())),
+                    EngineOutput::Charset { id, name } => send(&by_conn, &by_id, id, SessionCommand::Charset(name.into_bytes())),
                     EngineOutput::LineStarted { id } => send(&by_conn, &by_id, id, SessionCommand::LineStarted),
                     EngineOutput::LineDone { id } => send(&by_conn, &by_id, id, SessionCommand::LineDone),
                     EngineOutput::Close { id } => {
                         send(&by_conn, &by_id, id, SessionCommand::Close);
+                        if let Some(links) = &links {
+                            links.unlink(id);
+                        }
                         if let Some(conn) = by_id.remove(&id) {
                             by_conn.remove(&conn);
                             let _ = opened.send((conn, None));
@@ -334,6 +358,21 @@ pub async fn forward_outputs(
                     EngineOutput::ReloadConfig { id } => {
                         let game = reload.as_ref().and_then(|r| (r.0)()).map(Box::new);
                         let _ = store.send(crate::store::Job::Reload { id, game });
+                    }
+                    EngineOutput::DescriptionLookup { id, name } => {
+                        let _ = store.send(crate::store::Job::DescriptionLookup { id, name });
+                    }
+                    EngineOutput::DescriptionListing { id } => {
+                        let _ = store.send(crate::store::Job::DescriptionListing { id });
+                    }
+                    EngineOutput::RegistryLoad { id, name, seq } => {
+                        let _ = store.send(crate::store::Job::RegistryLoad { id, name, seq });
+                    }
+                    EngineOutput::RegistryLookup { id, name, command } => {
+                        let _ = store.send(crate::store::Job::RegistryLookup { id, name, command });
+                    }
+                    EngineOutput::RegistryListing { id, from } => {
+                        let _ = store.send(crate::store::Job::RegistryListing { id, from });
                     }
                     EngineOutput::GangQuery { id, query } => {
                         let _ = store.send(crate::store::Job::GangQuery { id, query });

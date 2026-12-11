@@ -6,6 +6,7 @@ original 1.11p. This page lists what is different. Anything not listed is meant 
 - [Deleted](#deleted)
 - [Product decisions](#product-decisions)
 - [Changed on purpose](#changed-on-purpose)
+- [MajorMUD Plus](#majormud-plus)
 - [Kept exact](#kept-exact)
 - [Not the same numbers](#not-the-same-numbers)
 - [Sysop commands and menu (T-055)](#sysop-commands-and-menu-t-055)
@@ -36,12 +37,28 @@ Stated here so they are not read as differences from a stock install.
 
 - **Death at -200.** `game.death_hp = -200`, the value the distribution shipped (the compiled-in
   default was -10).
-- **One character per account.** `game.characters_per_account = 1`
-  ([config.md](config.md), [defaults](../crates/silvermere-types/src/config.rs)).
+- **One character per account.** Fixed; there is no setting for it ([auth.md](auth.md)).
 - **Open signup** and a **3600 second inactive timeout** are under Changed on purpose below.
 
 ## Changed on purpose
 
+- **GMCP.** Telnet clients are offered GMCP (`net.gmcp`): room data for Mudlet's mapper and
+  health, mana and status for its gauges. A client that agrees also gets the direction names
+  without their hidden anti-script letter, which it would otherwise show, since such clients
+  apply no backspaces. Mudlet and other scrolling-log clients, named by their GMCP
+  `Core.Hello`, also get the line-mode stat editor instead of the full-screen form, which they
+  cannot draw; a GMCP client that is an ANSI terminal too (MudPlay) keeps the form. MegaMud and plain telnet decline GMCP and see the original text. See
+  [net.md](net.md#gmcp) and [clients.md](clients.md#mudlet).
+- **Character set negotiation.** Telnet clients are told the text is CP437 (telnet CHARSET,
+  `net.charset_negotiation`), so Mudlet switches its encoding by itself. Clients that
+  refuse or ignore the offer get the same bytes as before. See [net.md](net.md#charset).
+- **Every shop restocks.** The original queued restocks only for shops 0-199 and each restock
+  pass looked at only the 1000 newest queue entries, so a world with more shops never restocked
+  the rest, and once the queue passed 1000 entries the older ones stayed empty for ever.
+  silvermere walks every shop and the whole queue; a world under both sizes, the stock one
+  included, restocks exactly as before. `SYSOP LIST RESTOCK [shop]` filters by shop before its
+  2000-line cap and its `Total I2R` counts every pending entry, so a shop whose entries are old
+  is listed and a long queue is counted in full ([shops.md](engine/shops.md#restocking)).
 - **Accounts.** Passwords are stored with argon2id, failed logins lock an account for a while, and
   passwords are 1-128 bytes with no 5-9 character limit. See [auth.md](auth.md),
   [lockout code](../crates/silvermere-auth/src/lockout.rs).
@@ -49,6 +66,20 @@ Stated here so they are not read as differences from a stock install.
   prompt again and is not a failed attempt, so a stray Enter from a login script is harmless
   ([login code](../crates/silvermere-auth/src/login.rs)). Whitespace-only passwords are refused at
   signup and `account set-password`.
+- **A second login can take the account over.** The original refused a second connection
+  to an account that was logged on. silvermere asks `Disconnect the other connection and log
+  in here? (Y/N):` after the right password; `Y` closes the other connection as a hang-up
+  does and logs in here, `N` refuses as before (`net.login_takeover = true`; `false` keeps
+  the plain refusal). Connections that died without closing are also found by TCP keepalive
+  within about two minutes (`net.keepalive_secs`). See [auth.md](auth.md#the-dialogue),
+  [net.md](net.md#dead-connections).
+- **Moderation from outside the game.** The original had no way to keep a player out besides
+  deleting him. silvermere's sysop can disconnect a player, send him a line, mute him, hold him
+  in the jail room until a set time, ban his account or an IP address or block, and close the
+  realm to all but sysops, from `silvermere sysop` or the admin API; each is stored and holds
+  across restarts. The sysop can also watch a player's screen and type as them, unseen, and run
+  the game's own `SYSOP` commands without logging in. See [admin-api.md](admin-api.md#moderation),
+  [cli.md](cli.md#silvermere-sysop).
 - **Open signup.** Anyone may create an account with `NEW` (`game.open_signup = true`);
   [signup code](../crates/silvermere-auth/src/signup.rs). Set it to `false` and only a sysop can.
 - **Inactive timeout 3600 seconds.** `game.inactive_secs = 3600`. The login dialogue has its own
@@ -82,6 +113,9 @@ Stated here so they are not read as differences from a stock install.
   taken off it or a sysop's experience edit shows the next day. The report and the `cleanup.complete` audit line count the
   placed items put back, the exits reset, the shop slots topped up, the monsters placed in Shop
   rooms and the top list's entries.
+- **A gang shop's takings need an owner in the game or a book.** Bank books belong to accounts, so a
+  sale pays an owner who has a book at the gang bank, or who is on line (a new book is opened). The
+  original opened a book for any name, an offline owner or an empty one too; that money is lost here.
 - **Groups, following and dragging are not saved.** They live in the session only.
 - **Name validation finishes at once** instead of over several polling passes, with the same message.
 - **`set utf8 on`.** A player can switch a session to UTF-8 output; the default stays CP437
@@ -116,9 +150,10 @@ Stated here so they are not read as differences from a stock install.
 `game.published_dll_edits` (off by default) behaves as the original does with the published
 `WCCMMUD.DLL` edit set applied, for a world with more classes, races and shops than stock. It
 departs from 1.11p on purpose, so nothing else here assumes it. It keeps Smash, Perfect Stealth,
-Meditate and See Hidden on any class, race and level; initiates shops up to number 32766 and
-removes the practical limits on the restock queue and its display; and shows `(Weapon Hand)` for
+Meditate and See Hidden on any class, race and level; and shows `(Weapon Hand)` for
 two-handed weapons, `just hung up!!!`, `SYSOP` for `EDITED` and `SYSOP WAREZ` for `SYSOP LANCE`.
+The set also raised the restock limits (shops initiated, queue entries a pass, entries listed);
+every world restocks every shop and walks the whole queue now, so those edits need no switch.
 The list, with each edit's offset and the edits with nothing to port, is in
 `crates/silvermere-engine/src/dll_edits.rs`.
 
@@ -151,6 +186,41 @@ INVENTORY and WEALTH shows the whole purse, and shops, training, tolls, the hosp
 and script prices take what a purse is really worth. The bank amounts take up to eighteen digits,
 and a withdrawal comes as the fewest coins rather than as copper. Turning it off
 again caps nothing already in a bankbook: a balance past 32 bits stays and can be withdrawn.
+
+## MajorMUD Plus
+
+The add-on's runtime is native; its long screens stay the add-on's own text. With the package
+file installed they are loaded as an optional fifth message file. Only the short lines,
+prompts and replies are committed. Everything not listed here follows the add-on, including
+its stock quirks: an empty description save still charges, a failed payment redraws the
+attempted text under the warning, `A` always answers `Done.`, a registry lookup is by first
+name only, and a new character reusing a name inherits that name's registry. The 2026-12-06
+and 2026-12-08 MBBS v10 recordings of stock Plus
+([`tests/captures/plus-v10/`](../tests/captures/plus-v10/README.md)) confirm the menu
+markers, the Plus prompt, the registry card and labels, the charge prompt, the unapproved
+warning, the life price and cap, and those quirks. The second set is not one uniform
+configuration: the charge ran in `plus-registry-charge`, approval in
+`plus-describe-approval`, and the life in the `plus-life-purchase*` scenarios, with the other
+options off; each README names the options it ran under. A registry line is cut to 60
+characters; a card prints only the lines that exist; a listing is printed in one burst. The
+card's 15 columns are only ever exercised with shorter values, so its cut is not recorded.
+See [the engine note](engine/majormud-plus.md).
+
+| Original | silvermere | Why |
+|---|---|---|
+| Add-on activation codes | `game.addons` containing `"all"` or `"plus"` | licensing replaced by the existing add-on switch |
+| `SYSOPKEY` names the sysop key | the existing sysop role and `sysop_keys` | no separate key |
+| The add-on's options are re-read on a BBS reload | `[game.plus]` is read at startup; `SYSOP RELOAD` leaves it as it was, so a change needs a restart | the automatic host reload is not carried |
+| The option records in the add-on's message file | ignored; `[game.plus]` owns every value | one source for configuration |
+| A description is stored and printed verbatim, ANSI included | ANSI and C0 control bytes are stripped and non-CP437 text is refused | terminal-safety |
+| The host's description editor: ANSI `LINEDT` (`^G` save, `^O` quit with a confirmation, `^X` line editor, `^T` topic, `^R` help, `^U`/`^D` paging, `^Z` config), else the Worldgroup `EDITOR OPTIONS:` menu | a port-only full-screen editor on non-scrolling ANSI terminals of at least 80x23 (Mudlet and other scrolling-log clients get a `:`-per-line fallback); Ctrl-G saves, Ctrl-O or Escape aborts without a confirmation | the host editor is not carried, and only the stock menu's list and save options were recorded |
+| A description costs credits, copper and membership days, and the shipped text says "off your membership" | credits and days are dropped; the prompt is `This will cost you N copper.`; `desc_copper = 0` makes edits free, and only copper is charged if a sysop sets it. A short credit balance is refused, while the copper is taken as far as it goes; here a short copper balance is refused instead, since copper is the only currency carried | no BBS credits or memberships |
+| A life costs credits, copper and membership days, and the shipped text says "from your membership" | credits and days are dropped; the prompt is `This will cost you N copper.`; only `life_copper` is charged (default 10000), and the purchase is off by default (`buy_life = false`, which also hides the `[L]` line) because the original's `BUYLIFE` is a credit price, not a switch | no BBS credits or memberships; lives are therefore cheaper and opt-in |
+| A pending description is mailed to `APPRUSER` | a log line and the sysop's `L` listing | no BBS mail |
+| The only `MUDREG` is the BBS-global `/mudreg`; in-realm `MUDREG` is parsed as speech | the in-realm `MUDREG` command (there is no BBS-global command) | the port has no BBS-global commands; the in-realm command is a designed difference |
+| The registry card is an editable message-file template | the card is committed layout; the ten labels, prompts and value colour come from `[game.plus]` and are printed verbatim | the catalogue has no column widths; the labels remain sysop-editable |
+| The description, sysop and registry screens are message-file text, and the information screen carries the stock copyright line | `WCCMMPLS.MSG` supplies them (the stock package ships it, so the import installs it, a start-up adds it where it is missing, and `--plus` replaces it); a placeholder shows without it, and the information screen's copyright line is dropped | the same policy as the base I/C/A screens; the stock copyright line is what is dropped |
+| The add-on's offline utilities: action editor, database merge, contest tools, registry/description clearing | not carried | this is the runtime add-on only |
 
 ## Kept exact
 

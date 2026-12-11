@@ -10,10 +10,13 @@ admin_bind = "127.0.0.1:8080"   # host:port
 max_sessions = 256   # 1..=100000
 rlogin_bind = ""   # host:port, e.g. "127.0.0.1:2327"; empty = off. A BBS door logs its callers in here without a second login
 rlogin_trusted = []   # IP addresses allowed on rlogin_bind; empty = loopback only
+web_bind = "127.0.0.1:8088"   # host:port; empty = off. The web pages: documentation, FAQ and the settings editor (plain HTTP: loopback, or behind a TLS proxy)
+# web_hosts = []   # more host names the web pages answer to (a TLS proxy's public name); besides localhost and the bind address
 
 [admin]
 # tokens = []   # none by default; one [[admin.tokens]] table per token, see below. Also SILVERMERE_ADMIN_TOKENS (a JSON array)
-# A non-loopback server.admin_bind refuses to start without at least one token.
+# allow_remote = false   # a non-loopback server.admin_bind refuses to start unless this is true
+# A non-loopback server.admin_bind also refuses to start without at least one token.
 # [[admin.tokens]]
 # name = "ops"   # shown in the audit rows
 # token = "<a long random secret>"
@@ -24,6 +27,10 @@ url = ""   # sqlite://... or postgres://...; empty (the default) = sqlite://<dat
 
 [net]
 login_timeout_secs = 300   # 0 = off; idle seconds allowed in the login dialogue before the connection is closed
+keepalive_secs = 60   # 0 = off; quiet seconds before TCP keepalive checks a connection is still there
+login_takeover = true   # bool; a second login with the right password may disconnect the first
+gmcp = true   # bool; offer GMCP (room data for Mudlet's mapper, health/mana gauges) to telnet clients
+charset_negotiation = true   # bool; tell telnet clients the text is CP437 (telnet CHARSET), so Mudlet switches by itself
 
 [compat]
 bbs_menu = true   # bool
@@ -36,7 +43,6 @@ inactive_secs = 3600   # 60..=32000; INACTIVE
 death_hp = -200   # -20000..=0; DEATHHP (John: -200, the module default is -10)
 # rng_seed = 1   # u64; seed of the game RNG, absent = from the OS (serve --seed N)
 blank_lastname_allowed = false
-characters_per_account = 1   # 1..=255
 open_signup = true
 addons = ["all"]   # add-on packs
 sec_create = 5
@@ -99,6 +105,19 @@ tz = "America/Detroit"   # IANA zone `at` is read in (silvermere addition)
 
 [game.buffers]
 monsbuf = 300   # MONSBUF: the active-monster cache holds monsbuf + 1 slots
+roombuf = 4096  # ROOMBUF: the room cache holds roombuf + 1 slots, one per room
+
+[game.plus]
+desclen = 6   # lines allowed in a character description; 1..=10
+need_approval = true   # a new or changed description waits for a sysop
+desc_copper = 0   # copper charged to save a description; 0 makes edits free
+buy_life = false   # offer the extra-life purchase (off: BUYLIFE is a credit price)
+life_copper = 10000   # copper charged for an extra life; 0 makes lives free
+min_year = 1000   # minutes played per year of the registry's default age
+start_age = 17   # age a new registry starts at when its age is left at 0
+registry_colour = "\u001B[0;36;40m"
+registry_labels = ["\u001B[0m  \u001B[32mBirthplace: ", "\u001B[0m  \u001B[32mAssociates: ", "\u001B[0m     \u001B[32mEnemies: ", "\u001B[0m \u001B[32mFav Hangout: ", "\u001B[0;32m  Fav Weapon: ", "\u001B[0m    \u001B[32mDemeanor: ", "\u001B[0m    \u001B[32mDislikes: ", "\u001B[0m    \u001B[32mComments: ", "\u001B[0m            \u001B[32m: ", "\u001B[0m  \u001B[32mLast Words: "]
+registry_prompts = ["\u001B[0m\n\u001B[32mYour character's birthplace: ", "\u001B[0m\n\u001B[32mAssociates or friends in the Realm: ", "\u001B[0m\n     \u001B[32mEnemies: ", "\u001B[0m\n\u001B[32mFavorite Hangout: ", "\u001B[0m\n\u001B[32mYour weapon of choice: ", "\u001B[0m\n\u001B[32mYour demeanor or behaviour: ", "\u001B[0m\n\u001B[32mDislikes: ", "\u001B[0m\n\u001B[32mComments line one: ", "\u001B[0m\n\u001B[32mComments line two: ", "\u001B[0m\n\u001B[32mClosing Statement: "]
 
 [logging]
 format = "pretty"   # "pretty" or "json"

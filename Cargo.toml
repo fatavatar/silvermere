@@ -6,6 +6,7 @@ members = [
     "crates/silvermere-auth",
     "crates/silvermere-db",
     "crates/silvermere-engine",
+    "crates/silvermere-fsd",
     "crates/silvermere-import",
     "crates/silvermere-mme",
     "crates/silvermere-net",
@@ -14,14 +15,15 @@ members = [
     "crates/silvermere-testkit",
     "crates/silvermere-text",
     "crates/silvermere-types",
+    "crates/silvermere-web",
 ]
 # The crate template is copied by scaffolding cards; it is not built.
 exclude = ["crates/_template"]
 
 [workspace.package]
-version = "0.1.15"
+version = "1.2.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.0"
 publish = false
 license = "MIT"
 repository = "https://github.com/fatavatar/silvermere"
@@ -34,6 +36,7 @@ silvermere-api = { path = "crates/silvermere-api" }
 silvermere-auth = { path = "crates/silvermere-auth" }
 silvermere-db = { path = "crates/silvermere-db" }
 silvermere-engine = { path = "crates/silvermere-engine" }
+silvermere-fsd = { path = "crates/silvermere-fsd" }
 silvermere-import = { path = "crates/silvermere-import" }
 silvermere-mme = { path = "crates/silvermere-mme" }
 silvermere-net = { path = "crates/silvermere-net" }
@@ -42,6 +45,7 @@ silvermere-site = { path = "crates/silvermere-site" }
 silvermere-testkit = { path = "crates/silvermere-testkit" }
 silvermere-text = { path = "crates/silvermere-text" }
 silvermere-types = { path = "crates/silvermere-types" }
+silvermere-web = { path = "crates/silvermere-web" }
 anyhow = "1.0.104"
 argon2 = "0.6.0"
 axum = "0.8.9"
@@ -50,12 +54,14 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 fancy-regex = "0.20.0"
 figment = { version = "0.10.19", features = ["toml", "env"] }
 insta = "1.49.0"
+jetdb = "0.4.0"
 jiff = "0.2.38"
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
 metrics-util = { version = "0.20.4", default-features = false, features = ["debugging", "registry"] }
 miniz_oxide = "0.9.1"
 proptest = "1.12.0"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 rand = "0.10.3"
 rand_chacha = "0.10.0"
 regex = "1.13.1"
@@ -64,6 +70,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 slotmap = { version = "1.1.1", features = ["serde"] }
+socket2 = { version = "0.6.5", features = ["all"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "migrate", "macros"] }
 subtle = "2.6.1"
 thiserror = "2.0.21"

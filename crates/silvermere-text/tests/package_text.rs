@@ -6,7 +6,6 @@
 
 use sha2::{Digest, Sha256};
 use silvermere_text::catalogue::TemplatePiece;
-use silvermere_text::editor_screen::{CellKind, EditorScreen};
 use silvermere_text::package::{self, MOVED_KEYS, NOT_INSTALLED, PackageText};
 use silvermere_text::{Msg, Palette, render};
 
@@ -399,66 +398,189 @@ fn a_stray_percent_in_a_realms_help_prints_as_written() {
     );
 }
 
-// ---- the EDITCHA1 form --------------------------------------------------------------
+// ---- the creation forms as bytes ---------------------------------------------------
 
-fn editcha1() -> &'static EditorScreen {
-    crate::package();
-    EditorScreen::editcha1().expect("installed")
-}
-
-// 26 fields, then the error line
+// the bytes the form library is given: the message file's CP437, CR line ends
 #[test]
-fn editcha1_has_the_26_fields_and_the_error_line() {
-    let s = editcha1();
-    assert_eq!(s.field_count(), 26);
-    let m = s.message_field();
-    assert_eq!((m.row, m.col, m.width), (23, 1, 61));
-    assert_eq!(m.attr, b"\x1b[1;31m");
-    let kinds: Vec<CellKind> = (0..26).map(|n| s.field(n).kind).collect();
-    assert!(kinds[..4].iter().all(|k| *k == CellKind::Text));
-    assert!(kinds[4..22].iter().all(|k| *k == CellKind::Numeric));
-    assert!(kinds[22..].iter().all(|k| *k == CellKind::Text));
-}
-
-// the observed cursor positions of character creation; the capture
-// (tests/captures/creation-fsd/script.json until_cursor) agrees
-#[test]
-fn positions_match_the_observed_cursor() {
-    let s = editcha1();
-    assert_eq!(s.field_pos(0), (4, 20));
-    assert_eq!(s.field_pos(1), (5, 20));
-    for (i, row) in (9..=14).enumerate() {
-        assert_eq!(s.field_pos(6 + 3 * i), (row, 34), "stat {i}");
-        assert_eq!(s.field_pos(4 + 3 * i), (row, 19));
-        assert_eq!(s.field_pos(5 + 3 * i), (row, 27));
+fn form_bytes_are_the_message_file_bytes() {
+    let package = crate::package();
+    for (bytes, text) in [
+        (package.editcha1_bytes(), package.editcha1()),
+        (package.edtchan2_bytes(), package.edtchan2()),
+    ] {
+        // one byte a character, no replacement
+        assert_eq!(bytes.len(), text.chars().count());
+        assert_eq!(
+            bytes.iter().filter(|&&b| b == b'?').count(),
+            text.matches('?').count()
+        );
+        assert!(!bytes.contains(&b'\n'));
     }
-    assert_eq!(s.field_pos(22), (16, 22));
-    assert_eq!(s.field_pos(23), (17, 22));
-    assert_eq!(s.field_pos(24), (18, 22));
-    assert_eq!(s.field_pos(25), (20, 14));
-    assert_eq!(s.field(0).width, 18);
-    assert_eq!(s.field(6).width, 4);
-    assert_eq!(s.field(22).width, 15);
-    assert_eq!(s.field(25).width, 4);
+    // EDITCHA1's box drawing as the CP437 byte
+    assert!(package.editcha1_bytes().contains(&0xC4));
+}
+
+// ---- MajorMUD Plus's optional message file -----------------------------------------
+
+/// The base files from the stock package, with `plus` written as `WCCMMPLS.MSG`.
+fn plus_dir(tag: &str, plus: Option<&[u8]>) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("package-plus-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        package::HELP_FILE,
+        package::WCCMMUD_FILE,
+        package::WCCTEXT_FILE,
+        package::DLL_TEXT_FILE,
+    ] {
+        let bytes = std::fs::read(crate::stock::assets_dir().join(name)).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    if let Some(bytes) = plus {
+        std::fs::write(dir.join(package::PLUS_TEXT_FILE), bytes).unwrap();
+    }
+    dir
+}
+
+/// The text of [`plus_dir`], loaded and checked.
+fn load_with_plus(tag: &str, plus: Option<&[u8]>) -> PackageText {
+    let dir = plus_dir(tag, plus);
+    let text = PackageText::load(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    text
+}
+
+/// A synthetic add-on message file: enough for the parser, not the add-on's prose.
+fn plus_message(skip: Option<&str>, info: &str) -> Vec<u8> {
+    let entries = [
+        ("MAINMENU", "Synthetic Plus v%s\r\n"),
+        ("CHARDESC", "Description: %s\r\n"),
+        (
+            "ABOUDESC",
+            "A synthetic about screen with enough words.\r\n",
+        ),
+        ("SYSMMENU", "Synthetic sysop screen.\r\n"),
+        ("REGMENU", "Synthetic registry screen.\r\n"),
+        ("INFOTEXT", info),
+    ];
+    let mut text = String::from("LEVEL0 {Synthetic Plus}\r\n\r\n");
+    for (key, value) in entries {
+        if skip == Some(key) {
+            continue;
+        }
+        if value.is_empty() {
+            continue;
+        }
+        text.push_str(&format!("{key} {{{value}}} T synthetic\r\n\r\n"));
+    }
+    text.into_bytes()
 }
 
 #[test]
-fn field_bytes_match_the_capture() {
-    let s = editcha1();
+fn a_missing_plus_file_is_not_an_error() {
+    let package = load_with_plus("missing", None);
+    assert!(package.catalogue_text("plus_main_menu").is_none());
+    // the catalogue's placeholder is what a Plus screen shows until its file is installed
+    // (the process's installed text carries the stock file, so read the catalogue itself)
+    let catalogue =
+        silvermere_text::catalogue::parse(silvermere_text::msg::CATALOGUE_TOML).unwrap();
+    let placeholder = &catalogue.messages["plus_main_menu"].text;
+    assert!(placeholder.contains("MajorMUD Plus text is not installed"));
+    assert!(placeholder.contains("{version}"));
+}
+
+#[test]
+fn plus_screens_parse_and_take_their_arguments() {
+    let info = "Intro\r\n\x1b[32mCopyright 2026 Nobody\r\nAfter\r\n";
+    let package = load_with_plus("screens", Some(&plus_message(None, info)));
+    for screen in package::PLUS_MOVED_KEYS {
+        assert!(
+            package.catalogue_text(screen.key).is_some(),
+            "{}",
+            screen.msg_key
+        );
+    }
+
     assert_eq!(
-        s.draw(6, "50"),
-        b"\x1b[0;1m\x1b[9;34f\x1b[1m    \x1b[9;34f50".to_vec()
+        package.catalogue_text("plus_main_menu"),
+        Some("Synthetic Plus v{version}\r")
     );
     assert_eq!(
-        s.draw(5, "100"),
-        b"\x1b[0;1m\x1b[9;27f    \x1b[9;27f100".to_vec()
+        package.catalogue_text("plus_char_desc"),
+        Some("Description: {description}\r")
     );
-    assert_eq!(
-        s.focus(22, "SHORT"),
-        b"\x1b[16;22f\x1b[0;1;7m               \x1b[16;22fSHORT\x1b[16;22f".to_vec()
+    assert!(package.catalogue_pieces("plus_main_menu").is_some_and(|p| {
+        p.iter()
+            .any(|piece| matches!(piece, TemplatePiece::Arg(name) if name == "version"))
+    }));
+    assert!(package.catalogue_pieces("plus_char_desc").is_some_and(|p| {
+        p.iter()
+            .any(|piece| matches!(piece, TemplatePiece::Arg(name) if name == "description"))
+    }));
+}
+
+#[test]
+fn the_plus_copyright_line_is_dropped_after_an_sgr_escape() {
+    let info = "Intro\r\n\x1b[1;32mCopyright 2026 Nobody\r\nAfter\r\n";
+    let package = load_with_plus("copyright", Some(&plus_message(None, info)));
+    assert_eq!(package.catalogue_text("plus_info"), Some("Intro\rAfter\r"));
+    assert!(
+        !package
+            .catalogue_text("plus_info")
+            .unwrap()
+            .contains("Copyright")
     );
-    let mut clear = b"\x1b[0;1m\x1b[23;1f\x1b[1;31m".to_vec();
-    clear.extend([b' '; 61]);
-    assert_eq!(s.message(""), clear);
-    assert_eq!(s.cp_left(90), b"\x1b[20;33f\x1b[0m  90".to_vec());
+}
+
+#[test]
+fn a_plus_file_missing_a_screen_names_it() {
+    let dir = plus_dir(
+        "missing-screen",
+        Some(&plus_message(Some("REGMENU"), "Info.\r\n")),
+    );
+    let err = PackageText::load(&dir).unwrap_err();
+    assert_eq!(err.file, package::PLUS_TEXT_FILE);
+    assert!(err.problem.contains("REGMENU"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// a Plus file that does not parse is left out of the start-up load, so the game's own text
+// still installs; the start-up check still finds it and repairs or reports it
+#[test]
+fn a_broken_plus_file_is_left_out_not_fatal() {
+    let dir = plus_dir("broken-left-out", Some(b"MAINMENU {never closed\r\n"));
+    let err = PackageText::load(&dir).unwrap_err();
+    assert_eq!(err.file, package::PLUS_TEXT_FILE);
+
+    let text = PackageText::load_without_plus(&dir).expect("the game's text loads without Plus");
+    assert!(text.catalogue_text("plus_main_menu").is_none());
+    assert!(text.catalogue_text("goodtext").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plus_text_is_redacted_and_the_placeholder_is_separate() {
+    let package = load_with_plus("redact", Some(&plus_message(None, "Info.\r\n")));
+    assert!(
+        package
+            .redact("A synthetic about screen with enough words.")
+            .contains("[package text]")
+    );
+    assert_ne!(package::PLUS_NOT_INSTALLED, NOT_INSTALLED);
+    let catalogue =
+        silvermere_text::catalogue::parse(silvermere_text::msg::CATALOGUE_TOML).unwrap();
+    for screen in package::PLUS_MOVED_KEYS {
+        let entry = &catalogue.messages[screen.key];
+        if screen.args.is_empty() {
+            assert_eq!(entry.text, package::PLUS_NOT_INSTALLED, "{}", screen.key);
+        } else {
+            // the notice, then the template's own argument line
+            assert!(
+                entry.text.starts_with(package::PLUS_NOT_INSTALLED),
+                "{}: {:?}",
+                screen.key,
+                entry.text
+            );
+        }
+    }
 }

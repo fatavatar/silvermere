@@ -10,12 +10,19 @@ pub mod cli;
 pub mod cmd_import;
 pub mod commands;
 pub mod config;
+pub mod console;
 pub mod gate;
 pub mod mme;
+pub mod moderation;
+pub mod mods;
+pub mod planned;
 pub mod realm_text;
+pub mod restart;
 pub mod site;
+pub mod spectate;
 pub mod stock;
 pub mod store;
+pub mod web;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -40,6 +47,9 @@ pub struct Running {
     pub admin_addr: Option<SocketAddr>,
     /// The bound rlogin address (`server.rlogin_bind`), when it is on.
     pub rlogin_addr: Option<SocketAddr>,
+    /// The bound address of the web pages (`server.web_bind`), when they are on and the
+    /// address was free.
+    pub web_addr: Option<SocketAddr>,
     /// Send `true` (or drop) to stop accepting and ticking.
     pub shutdown: watch::Sender<bool>,
     /// The engine's input channel (the admin API and tests feed it).
@@ -47,6 +57,8 @@ pub struct Running {
     /// The scheduled backup's state, which `/v1/backup` shows; `serve` runs the schedule
     /// with it ([`backups::schedule::run`], T-150).
     pub backups: backups::Shared,
+    /// The planned shutdown (`/v1/shutdown`); `serve` stops when it comes due.
+    pub planned: std::sync::Arc<planned::PlannedShutdown>,
     engine: Option<std::thread::JoinHandle<World>>,
     /// The admin listener and the event writer; aborted on stop (an open SSE connection
     /// would otherwise keep the runtime alive).
@@ -62,6 +74,8 @@ pub struct Running {
     flushed: watch::Receiver<u64>,
     /// The worker's progress, for a shutdown deciding whether to keep waiting (T-113).
     progress: silvermere_db::persist::Progress,
+    /// An editor's hold on the worker (`/v1/world-hold`): a shutdown ends it first.
+    world_hold: std::sync::Arc<silvermere_api::world_hold::Holds>,
 }
 
 /// How long shutdown waits for the persistence barrier with no write saved before
@@ -148,6 +162,9 @@ impl Running {
         tracing::info!("shutdown phase 1/4: saving characters");
         // No new connections, no more ticks.
         let _ = self.shutdown.send(true);
+        if self.world_hold.end_all() {
+            tracing::warn!("an editor's world hold was ended by the shutdown");
+        }
         let mut flushed = self.flushed.clone();
         flushed.mark_unchanged();
         let (reply, report_rx) = mpsc::channel();
@@ -244,6 +261,7 @@ impl Running {
     /// finish. Returns the world as it was at shutdown.
     pub async fn stop(mut self) -> anyhow::Result<World> {
         let _ = self.shutdown.send(true);
+        self.world_hold.end_all();
         let _ = self.to_engine.send(EngineInput::Shutdown);
         let handle = self.engine.take().context("engine already joined")?;
         let world = tokio::task::spawn_blocking(move || handle.join())
@@ -368,15 +386,32 @@ pub async fn serve_world_with_db(
 ) -> anyhow::Result<Running> {
     world.compat = engine_compat(&cfg);
     let addr: SocketAddr = cfg.server.telnet_bind.parse()?;
+    // the closed realm and the IP bans, shared by the login, the listener and the sysop's
+    // tools; read back from the store below, before anyone connects
+    let realm = std::sync::Arc::new(silvermere_auth::RealmGate::default());
+    let ip_bans = std::sync::Arc::new(moderation::IpBans::default());
+    // the players' screens and their connections, for the sysop watching one
+    let screens = std::sync::Arc::new(silvermere_net::Screens::default());
+    let links = std::sync::Arc::new(spectate::Links::default());
     let net_cfg = silvermere_net::ServerConfig {
+        ip_filter: Some(ip_bans.clone()),
         max_sessions: cfg.server.max_sessions as usize,
         // the engine and the login gate send `LineStarted` for every line they take (T-094);
         // output waits while a line is typed, as on the MajorBBS host
         session: silvermere_net::SessionConfig {
             hold_line_echo: true,
             hold_output_while_typing: true,
+            screens: Some(screens.clone()),
+            gmcp: cfg.net.gmcp,
+            // the login dialogue is CP437; the engine asks again for UTF-8 game text
+            charset: cfg
+                .net
+                .charset_negotiation
+                .then(|| silvermere_engine::charset::CP437.as_bytes().to_vec()),
             ..Default::default()
         },
+        keepalive: (cfg.net.keepalive_secs > 0)
+            .then(|| Duration::from_secs(u64::from(cfg.net.keepalive_secs))),
         ..Default::default()
     };
     let listener = silvermere_net::bind(addr, &net_cfg)?;
@@ -416,6 +451,9 @@ pub async fn serve_world_with_db(
                 .with_context(|| format!("opening {}", cfg.database_shown()))?,
         ),
     };
+    moderation::restore(&events_db, &realm, &ip_bans)
+        .await
+        .context("reading the closed realm and the IP bans")?;
     let (shutdown, stop) = watch::channel(false);
     let (to_engine, from_bin) = mpsc::channel();
     let (outputs, from_engine) = mpsc::channel();
@@ -431,13 +469,43 @@ pub async fn serve_world_with_db(
     let progress = persist.progress();
     let vitals = admin::Vitals::with_persist(persist.watch());
     let backups = backups::Shared::load(&cfg);
-    let state = admin::api_state(
+    let planned = std::sync::Arc::new(planned::PlannedShutdown::new(to_engine.clone()));
+    let mut state = admin::api_state(
         &cfg,
         events_db.clone(),
         to_engine.clone(),
         vitals.clone(),
         std::sync::Arc::new(backups.clone()),
+        planned.clone(),
+        std::sync::Arc::new(
+            moderation::Operator::new(
+                events_db.clone(),
+                to_engine.clone(),
+                realm.clone(),
+                ip_bans.clone(),
+            )
+            .watching(screens.clone(), links.clone()),
+        ),
     );
+    // the world holds go through the persistence worker (`/v1/world-hold`), by a handle
+    // that does not keep it running once the game's are dropped
+    state.world = std::sync::Arc::new(admin::DbWorldLoader::new(
+        events_db.clone(),
+        Some(persist.hold_handle()),
+    ));
+    // Nightmare Redux mod packs (`/v1/mods`), kept in <data_dir>/mods/
+    state.mods = std::sync::Arc::new(mods::ApiInstaller(std::sync::Arc::new(
+        mods::Installer::new(cfg.clone(), events_db.clone()),
+    )));
+    // the web console's token: in memory only, for the console's in-process calls
+    let console_secret = console::new_secret();
+    state.console = Some(silvermere_api::Token::new(
+        "web-console",
+        &console_secret,
+        &[silvermere_api::Scope::Admin],
+    ));
+    let console_app = silvermere_api::router(state.clone());
+    let world_hold = state.world_hold.clone();
     silvermere_engine::metrics::describe_all();
     metrics::gauge!(
         silvermere_engine::metrics::BUILD_INFO,
@@ -450,7 +518,7 @@ pub async fn serve_world_with_db(
         state.log.clone(),
         state.events.clone(),
     ));
-    let admin_tasks = vec![tokio::spawn(async move {
+    let mut admin_tasks = vec![tokio::spawn(async move {
         let never = std::future::pending();
         if let Err(e) = silvermere_api::serve(admin_listener, state, never).await {
             tracing::error!(%e, "admin listener stopped");
@@ -495,6 +563,57 @@ pub async fn serve_world_with_db(
             }
         });
     }
+    // The web pages. They are on by default, so an address that is taken must not stop
+    // the game from starting: the server runs without them and says so.
+    let mut web_addr = None;
+    if !cfg.server.web_bind.is_empty() {
+        let bind = &cfg.server.web_bind;
+        match tokio::net::TcpListener::bind(bind.parse::<SocketAddr>()?).await {
+            Ok(listener) => {
+                let addr = listener.local_addr()?;
+                web_addr = Some(addr);
+                if !silvermere_api::is_loopback_bind(bind).unwrap_or(false) {
+                    tracing::warn!(
+                        %addr,
+                        "the web pages are reachable from other hosts over plain HTTP: put a TLS proxy in front before signing in from elsewhere"
+                    );
+                }
+                tracing::info!(%addr, "web pages on (documentation, FAQ, settings)");
+                let web = silvermere_web::WebState {
+                    settings: Some(std::sync::Arc::new(
+                        web::FileSettings::new(&cfg).with_engine(to_engine.clone()),
+                    )),
+                    login: Some(std::sync::Arc::new(web::AccountLogin::new(
+                        events_db.clone(),
+                    ))),
+                    sessions: silvermere_web::Sessions::with_key(web::session_key(&cfg.data_dir)),
+                    hosts: Some(web::web_hosts(&cfg)),
+                    console: Some(std::sync::Arc::new(console::ApiConsole::new(
+                        console_app,
+                        console_secret,
+                    ))),
+                    notices: if silvermere_api::is_loopback_bind(&cfg.server.admin_bind)
+                        .unwrap_or(true)
+                    {
+                        Vec::new()
+                    } else {
+                        vec![silvermere_api::remote_warning(&cfg.server.admin_bind)]
+                    },
+                    ..silvermere_web::WebState::open(env!("CARGO_PKG_VERSION"))
+                };
+                admin_tasks.push(tokio::spawn(async move {
+                    let never = std::future::pending();
+                    if let Err(e) = silvermere_web::serve(listener, web, never).await {
+                        tracing::error!(%e, "web listener stopped");
+                    }
+                }));
+            }
+            Err(e) => tracing::warn!(
+                %e,
+                "server.web_bind {bind} could not be bound: running without the web pages"
+            ),
+        }
+    }
     let (gate_tx, gate_rx) = tmpsc::channel(256);
     let (gate_registry_tx, gate_registry_rx) = tmpsc::unbounded_channel();
     let (control_tx, control_rx) = tmpsc::unbounded_channel();
@@ -506,17 +625,22 @@ pub async fn serve_world_with_db(
                 db.clone(),
                 silvermere_auth::SystemClock,
                 silvermere_auth::LockoutConfig::default(),
-            );
+            )
+            .with_evict(std::sync::Arc::new(gate::GateEvict(control_tx.clone())))
+            .with_realm(realm.clone());
             let deps = gate::GateDeps {
                 service: std::sync::Arc::new(service),
                 db,
                 config: silvermere_auth::LoginConfig {
                     login_art: silvermere_auth::art::load(&cfg.data_dir.join("assets")).bytes,
                     open_signup: cfg.game.open_signup,
+                    takeover: cfg.net.login_takeover,
                     ..Default::default()
                 },
+                plus: cfg.game.addon_enabled("plus"),
                 login_timeout: (cfg.net.login_timeout_secs > 0)
                     .then(|| Duration::from_secs(u64::from(cfg.net.login_timeout_secs))),
+                ip_filter: Some(ip_bans.clone()),
             };
             tokio::spawn(gate::run(
                 net_rx,
@@ -560,6 +684,7 @@ pub async fn serve_world_with_db(
             events: game_events,
             store: store_tx,
             reload: Some(config_reloader(&cfg)),
+            links: Some(links.clone()),
         },
         vitals.engine_alive_flag(),
     ));
@@ -582,9 +707,11 @@ pub async fn serve_world_with_db(
         telnet_addr,
         admin_addr: Some(admin_addr),
         rlogin_addr,
+        web_addr,
         shutdown,
         to_engine,
         backups,
+        planned,
         engine: Some(engine),
         admin_tasks,
         events_task: Some(events_task),
@@ -592,6 +719,7 @@ pub async fn serve_world_with_db(
         store_task: Some(store_task),
         flushed,
         progress,
+        world_hold,
     })
 }
 
@@ -725,6 +853,7 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::Result
             return Ok(ExitCode::from(code as u8));
         }
     };
+    config::remember_invocation(cli.data_dir.as_deref(), &cli.overrides());
     let Some(command) = &cli.command else {
         // T-109: a double-click. Logs go to the data directory; the console keeps the plain
         // lines, and a failure stays on screen until Enter.
@@ -749,6 +878,9 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::Result
     if let Healthcheck(a) = command {
         return Ok(commands::healthcheck::run(a));
     }
+    if let Web { action } = command {
+        return commands::web::run(action);
+    }
     if let Service { action } = command {
         return commands::service::run(action, cli.data_dir.as_deref(), &cli.overrides());
     }
@@ -771,14 +903,16 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::Result
         Backup(a) => commands::backup::run(&cfg, a),
         Restore(a) => commands::restore::run(&cfg, a),
         Account { action } => commands::account::run(&cfg, action),
+        Character { action } => commands::character::run(&cfg, action),
         Admin { action } => commands::admin::run(&cfg, action),
-        Sysop { action } => commands::sysop::run(&cfg, action),
+        Sysop { action, json } => Ok(commands::sysop::run(&cfg, action, *json)),
+        Mod { action } => commands::mods::run(&cfg, action),
         Setup(a) => commands::first_start::setup(
             &cfg,
             a.yes,
             &config::config_target(cli.data_dir.as_deref(), &cli.overrides()),
         ),
         Healthcheck(a) => Ok(commands::healthcheck::run(a)),
-        Service { .. } | Settings { .. } => unreachable!("dispatched above"),
+        Service { .. } | Settings { .. } | Web { .. } => unreachable!("dispatched above"),
     }
 }
