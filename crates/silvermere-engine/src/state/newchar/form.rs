@@ -31,7 +31,8 @@ use crate::state::newchar::stat_editor::{Field, Stat, StatEditor, Verdict};
 use crate::state::newchar::{self, leading_int};
 use crate::world::World;
 
-/// `statflds`: the form's fields.
+/// `statflds`: the form's fields. The game's own ceiling on a total is [`TOTAL_MAX`]; the
+/// form opens with [`statflds`], which lifts it for a race that goes higher.
 pub const STATFLDS: &[u8] = b"LOCALNAME() LASTNAME() RACE CLASS \
 BASE_STR MAX_STR TOT_STR(MIN=10, MAX=250) \
 BASE_INT MAX_INT TOT_INT(MIN=10, MAX=250) \
@@ -43,6 +44,28 @@ HAIR_LEN(ALT=None ALT=Short ALT=Shoulder-Length ALT=Long ALT=Waist-length ALT=An
 HAIR_COL(ALT=Black ALT=White ALT=Silver ALT=Red ALT=Brown ALT=Dark-Brown ALT=Blonde ALT=Green ALT=Blue ALT=Grey MULTICHOICE) \
 EYE_COL(ALT=Black ALT=Crimson ALT=Yellow ALT=Pale-Blue ALT=Sea-Blue ALT=Dark-Blue ALT=Grey-Blue ALT=Slate-Grey ALT=Bright-Green ALT=Forest-Green ALT=Pale-Green ALT=Chesnut-Brown ALT=Dark-Brown ALT=Hazel ALT=Violet ALT=Lavender ALT=Golden MULTICHOICE) \
 SAVE(ALT=SAVE ALT=EDIT ALT=QUIT MULTICHOICE)";
+
+/// `MAX=` of the six totals in [`STATFLDS`].
+const TOTAL_MAX: i16 = 250;
+
+/// [`STATFLDS`] for `rac`: a total's `MAX=` is the race's maximum where that is above
+/// [`TOTAL_MAX`]. The game never had such a race; its fixed 250 would refuse a total the
+/// race allows. Every other race gets the game's own fields.
+fn statflds(rac: &Race) -> Vec<u8> {
+    let mut spec = String::from_utf8_lossy(STATFLDS).into_owned();
+    let maxima = [
+        rac.maxstr, rac.maxint, rac.maxwil, rac.maxagi, rac.maxhea, rac.maxcha,
+    ];
+    for (total, max) in TOTALS.iter().zip(maxima) {
+        if max > TOTAL_MAX {
+            spec = spec.replace(
+                &format!("{total}(MIN=10, MAX={TOTAL_MAX})"),
+                &format!("{total}(MIN=10, MAX={max})"),
+            );
+        }
+    }
+    spec.into_bytes()
+}
 
 /// The stock package's `EDTCHAN2` as the host hands it over, for when no package text is
 /// installed.
@@ -99,7 +122,7 @@ impl StatForm {
             Some(p) => (getasc(&p.edtchan2_bytes()), Mode::Linear),
             None => (STOCK_EDTCHAN2.to_vec(), Mode::Linear),
         };
-        let form = Form::prepare(&template, STATFLDS, mode, &statanss(plr, rac, cls));
+        let form = Form::prepare(&template, &statflds(rac), mode, &statanss(plr, rac, cls));
         Self {
             form,
             ain: Ain::default(),
