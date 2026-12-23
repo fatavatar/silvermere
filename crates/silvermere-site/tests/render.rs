@@ -174,6 +174,30 @@ fn the_world_lists_what_players_count() {
 }
 
 #[test]
+fn the_guide_names_the_classes_each_stat_casts_for() {
+    let mut site = site();
+    let mut druid = blank_class(3);
+    druid.name = "Druid <of the Grove>".into();
+    druid.magery = Magery::from_code(3);
+    site.classes.push(druid);
+    let pages = render(&site);
+    let play = page(&pages, "play.html");
+    assert!(play.contains("href=\"#what-the-stats-do\""));
+    let stat = |name: &str| {
+        let from = play.find(&format!("<dt>{name}</dt>")).expect(name);
+        &play[from..from + play[from..].find("</dd>").unwrap()]
+    };
+    let druid = "Druid &lt;of the Grove&gt;.";
+    assert!(stat("Intellect").contains(&format!("</strong> Mage, {druid}")));
+    assert!(stat("Willpower").contains(&format!("</strong> {druid}")));
+    // no bard here, and no stat of a fighter's casts
+    for name in ["Charm", "Strength", "Agility", "Health"] {
+        assert!(!stat(name).contains("Casting stat"), "{name}");
+    }
+    assert!(!play.contains("{CAST"));
+}
+
+#[test]
 fn the_guide_uses_the_realms_numbers_and_screens() {
     let pages = render(&site());
     let play = page(&pages, "play.html");
