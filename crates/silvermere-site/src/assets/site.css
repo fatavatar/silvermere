@@ -164,6 +164,10 @@ p, ol, ul, dl { max-width: 44rem; }
 /* the guide */
 .guide { scroll-margin-top: 1rem; }
 .callout { background: var(--paper-2); padding: 0.6rem 1rem; display: inline-block; }
+.stat-guide { display: grid; grid-template-columns: auto 1fr; gap: 0.6rem 1.2rem; margin: 0 0 1rem; }
+.stat-guide dt { font: 500 1.1rem var(--display); color: var(--red); }
+.stat-guide dd { margin: 0; }
+.stat-guide .casters { display: block; font-size: 0.95rem; color: var(--ink-2); }
 .commands { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 0 2.5rem; }
 .cmd-group h3 { color: var(--red); }
 .cmd-group dl { display: grid; grid-template-columns: auto 1fr; gap: 0.3rem 0.9rem; margin: 0; }

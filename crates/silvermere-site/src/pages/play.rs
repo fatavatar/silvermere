@@ -1,6 +1,8 @@
 //! How to play MajorMUD: the guide for someone who has never seen it, and a reminder for
 //! someone who has not played in twenty years.
 
+use silvermere_types::enums::Magery;
+
 use super::telnet_command;
 use crate::Site;
 use crate::html::{esc, shell, slug};
@@ -22,6 +24,21 @@ const SECTIONS: &[(&str, &str)] = &[
         r#"<p>You choose a <a href="races.html">race</a> and a <a href="classes.html">class</a>, then spend character points (CP) on six stats: strength, intellect, willpower, agility, health and charm. Your race sets the floor and ceiling of each stat; your class decides what you can equip and cast.</p>
 <p>Some advice for a first character: a warrior-type (Warrior, Paladin, Witchunter) is the gentlest start, because it hits hard, wears heavy armour and needs no spells. Put points into strength and health. Mages and priests are rewarding but fragile early. Thieves and ninjas live by stealth and backstabs, which takes practice.</p>
 <p>Each class and race also changes how much experience a level costs. The <a href="classes.html#experience">experience calculator</a> shows the totals for any pairing.</p>"#,
+    ),
+    // From the engine's own sums (`player/secondary.rs`, `combat/fighter.rs`, `regen.rs`,
+    // `economy.rs`), not the game's help topics, which promise a little more than it does.
+    (
+        "What the stats do",
+        r#"<dl class="stat-guide">
+<dt>Strength</dt><dd>Harder hits, better accuracy, and how much you can carry. A weapon too heavy for your strength swings slower. It also breaks down doors.</dd>
+<dt>Agility</dt><dd>Faster swings, so more of them each round, and the best stat for dodging. A little accuracy. Stealth, backstabs, picking locks, stealing and finding traps all lean on it.</dd>
+<dt>Health</dt><dd>Hit points, and how fast you heal. Every 16 points is worth about one more hit point per level, counting the levels you already have.</dd>
+<dt>Intellect</dt><dd>Critical hits, noticing what's hidden, tracking and the thief's skills, with some magic resistance.{CAST_INTELLECT}</dd>
+<dt>Willpower</dt><dd>Most of your magic resistance, so hostile spells fail or hurt less. A little perception and tracking.{CAST_WILLPOWER}</dd>
+<dt>Charm</dt><dd>Better prices in shops, both buying and selling, and some dodging. A little help with stealth, stealing and traps.{CAST_CHARM}</dd>
+</dl>
+<p>A casting stat makes your spells succeed more often and brings mana back faster. How much mana you can hold comes from your class and level, not your stats.</p>
+<p>The first ten points you add to a stat cost 1 CP each, the next ten 2 each, and so on up to 10 each. Raising two or three stats a fair way costs less than pushing one to its limit.</p>"#,
     ),
     (
         "Reading the screen",
@@ -154,7 +171,16 @@ pub fn render(site: &Site) -> String {
         let html = html
             .replace("{SCREEN}", &sample_screen(site))
             .replace("{DEATH_HP}", &signed_thousands(site.death_hp))
-            .replace("{TOP_COIN}", &esc(&site.top_coin));
+            .replace("{TOP_COIN}", &esc(&site.top_coin))
+            .replace(
+                "{CAST_INTELLECT}",
+                &casters(site, &[Magery::Mage, Magery::Druid]),
+            )
+            .replace(
+                "{CAST_WILLPOWER}",
+                &casters(site, &[Magery::Priest, Magery::Druid]),
+            )
+            .replace("{CAST_CHARM}", &casters(site, &[Magery::Bard]));
         body.push_str(&format!(
             "<section class=\"guide\" id=\"{id}\">\n<h2>{}</h2>\n{html}\n</section>\n",
             esc(heading)
@@ -194,6 +220,25 @@ pub fn render(site: &Site) -> String {
         "How the game works, and the commands to start with.",
         &sections,
         &body,
+    )
+}
+
+/// The realm's classes that cast by a stat, those of the `magery` kinds, as a sentence to
+/// follow what else the stat does; empty when the realm has none. A druid's kind casts by
+/// intellect and willpower both.
+fn casters(site: &Site, magery: &[Magery]) -> String {
+    let names: Vec<String> = site
+        .classes
+        .iter()
+        .filter(|c| magery.contains(&c.magery))
+        .map(|c| esc(&c.name))
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        " <span class=\"casters\"><strong>Casting stat for:</strong> {}.</span>",
+        names.join(", ")
     )
 }
 
