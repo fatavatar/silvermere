@@ -126,6 +126,9 @@ Stated here so they are not read as differences from a stock install.
 - **Shutdown** saves every character on SIGTERM ([metrics.md](metrics.md#shutdown-and-backups),
   [test](../bin/silvermere/tests/shutdown.rs)).
 - **The character editor** is the original's line-mode path. The full-screen ANSI editor is not built yet.
+- **A race maximum above 250 can be trained to.** The original's stat form takes no total above 250,
+  whatever the race record allows. silvermere's form takes the race's maximum when that is higher;
+  no stock race is ([form code](../crates/silvermere-engine/src/state/newchar/form.rs)).
 - **FEEDBACK is an audit event, not mail.** The original mailed the comments to WCC support through
   the BBS's mail. silvermere has no BBS mail: the same text
   ("user-id -- name (map/room)", `INP:` and the typed line, the version) goes out as a `feedback`

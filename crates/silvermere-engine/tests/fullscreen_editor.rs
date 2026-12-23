@@ -466,6 +466,34 @@ fn an_accepted_stat_shows_the_cp_left() {
     assert!(got.ends_with(&want), "{}", escape(&got));
 }
 
+// A race that goes above the form's own MAX=250: the race's maximum is the ceiling of that
+// total, and the totals of the other stats keep 250
+#[test]
+fn a_race_maximum_above_250_is_the_ceiling() {
+    let (mut engine, rx) = new_engine();
+    let human = engine.world.races.values_mut().next().unwrap();
+    human.maxstr = 350;
+    human.basecp = 5000;
+    let (id, _) = to_form(&mut engine, &rx, default_caps());
+    keys(&mut engine, &rx, id, b"\rStonebrook\r");
+    let text = plain(&key_bytes(&mut engine, &rx, id, b"351\r"));
+    assert!(
+        text.contains("Strength may not be higher than 350."),
+        "{text:?}"
+    );
+    let got = key_bytes(&mut engine, &rx, id, b"350\r");
+    // 350 over 40: 450 for the first 90 points, 10 each for the other 220
+    let mut want = cp_display(5000 - 2650);
+    want.extend(b"\x1b[9;34f\x1b[0;1;37;40m 350");
+    want.extend(selected(10, 34, "40", 4, true));
+    assert!(got.ends_with(&want), "{}", escape(&got));
+    let text = plain(&key_bytes(&mut engine, &rx, id, b"251\r"));
+    assert!(
+        text.contains("Intellect may not be higher than 100."),
+        "{text:?}"
+    );
+}
+
 // Layer 2: the help area as the form shows it
 #[test]
 fn error_message_snapshot() {
